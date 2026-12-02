@@ -1,7 +1,7 @@
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { acceptWebSocketUpgrade, nanoToUsd, usdToNano } from '../protocol/index.mjs'
-import { NanoLedger } from './ledger.mjs'
+import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
 import { HouseUpstream, assertSafePublicUrl } from './upstream.mjs'
 import { SellerRouter, buildPublicAttestationSummary } from './router.mjs'
 import { PaymentEngine } from './payments.mjs'
@@ -11,8 +11,10 @@ import {
   buildAgentManifest,
   buildLlmsTxt,
   buildOpenApiSpec,
+  renderCreatorStorefrontHtml,
   renderDashboardHtml,
   renderReceiptHtml,
+  renderTopupHtml,
 } from './docs.mjs'
 
 /**
@@ -27,18 +29,19 @@ export function createSwitchServer(opts = {}) {
 
   const ledger = new NanoLedger({
     dataDir: opts.dataDir ?? process.env.DATA_DIR ?? null,
-    platformFeeBps: Number(opts.platformFeeBps ?? process.env.PLATFORM_FEE_BPS ?? 500),
+    platformFeeBps: Number(opts.platformFeeBps ?? process.env.PLATFORM_FEE_BPS ?? 1000),
     referrerShareBps: Number(opts.referrerShareBps ?? process.env.REFERRER_SHARE_BPS ?? 1500),
-    houseMarginBps: Number(opts.houseMarginBps ?? process.env.HOUSE_MARGIN_BPS ?? 1000),
+    houseMarginBps: Number(opts.houseMarginBps ?? process.env.HOUSE_MARGIN_BPS ?? 2500),
     earnedBondTargetNano: usdToNano(
-      String(opts.earnedBondUsd ?? process.env.EARNED_BOND_USD ?? '2.00')
+      String(opts.earnedBondUsd ?? process.env.EARNED_BOND_USD ?? '0.50')
     ),
-    defaultSandboxCalls: Number(opts.defaultSandboxCalls ?? process.env.SANDBOX_FREE_CALLS ?? 10),
+    defaultSandboxCalls: Number(opts.defaultSandboxCalls ?? process.env.SANDBOX_FREE_CALLS ?? 2),
   })
 
   const house = new HouseUpstream({
     upstreamUrl: opts.upstreamUrl ?? process.env.HOUSE_UPSTREAM_URL ?? '',
     upstreamKey: opts.upstreamKey ?? process.env.HOUSE_UPSTREAM_KEY ?? '',
+    houseMarginBps: ledger.houseMarginBps,
     modelPricePerMillionUsd: opts.modelPricePerMillionUsd,
   })
 
@@ -61,6 +64,9 @@ export function createSwitchServer(opts = {}) {
     coinosApiUrl: opts.coinosApiUrl ?? process.env.COINOS_API_URL,
     coinosApiToken: opts.coinosApiToken ?? process.env.COINOS_API_TOKEN,
     webhookSecret: opts.webhookSecret ?? process.env.COINOS_WEBHOOK_SECRET ?? '',
+    stripeSecretKey: opts.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '',
+    stripeWebhookSecret: opts.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET ?? '',
+    stripeApiUrl: opts.stripeApiUrl ?? process.env.STRIPE_API_URL,
     maxHourlyWithdrawNano: usdToNano(
       String(opts.maxHourlyWithdrawUsd ?? process.env.MAX_HOURLY_WITHDRAW_USD ?? '100.00')
     ),
@@ -72,8 +78,9 @@ export function createSwitchServer(opts = {}) {
     enabled:
       opts.heartbeatEnabled ??
       (process.env.HEARTBEAT_ENABLED === 'true' || process.env.NODE_ENV === 'production'),
-    intervalMs: Number(opts.heartbeatIntervalMs ?? process.env.HEARTBEAT_INTERVAL_MS ?? 300_000),
-    dailyBudgetUsd: String(opts.heartbeatDailyUsd ?? process.env.HEARTBEAT_DAILY_USD ?? '0.14'),
+    intervalMs: Number(opts.heartbeatIntervalMs ?? process.env.HEARTBEAT_INTERVAL_MS ?? 1_800_000),
+    cooldownMs: Number(opts.heartbeatCooldownMs ?? process.env.HEARTBEAT_COOLDOWN_MS ?? 3_600_000),
+    dailyBudgetUsd: String(opts.heartbeatDailyUsd ?? process.env.HEARTBEAT_DAILY_USD ?? '0.05'),
   })
   router.onSessionRegistered = (sessionId) => heartbeat.scheduleWelcomePing(sessionId)
 
@@ -86,8 +93,15 @@ export function createSwitchServer(opts = {}) {
   /** @type {Map<string, number[]>} clientIp -> registration timestamps in last hour */
   const regRateLimits = new Map()
   const maxRegistrationsPerIpPerHour = Number(
-    opts.maxRegistrationsPerIpPerHour ?? process.env.MAX_REG_PER_IP_HOUR ?? 100
+    opts.maxRegistrationsPerIpPerHour ?? process.env.MAX_REG_PER_IP_HOUR ?? 5
   )
+  /** @type {Map<string, number[]>} clientIp -> sandbox call timestamps in last 24h */
+  const sandboxIpUsage = new Map()
+  const maxSandboxCallsPerIpPerDay = Number(
+    opts.maxSandboxCallsPerIpPerDay ?? process.env.MAX_SANDBOX_PER_IP_DAY ?? 2
+  )
+  /** @type {Map<string, number[]>} clientIp -> stripe session creation timestamps in last hour */
+  const stripeRateLimits = new Map()
 
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res, {
@@ -99,6 +113,9 @@ export function createSwitchServer(opts = {}) {
       commons,
       regRateLimits,
       maxRegistrationsPerIpPerHour,
+      sandboxIpUsage,
+      maxSandboxCallsPerIpPerDay,
+      stripeRateLimits,
       publicOrigin,
     }).catch((err) => {
       if (!res.headersSent) {
@@ -161,11 +178,13 @@ async function handleHttpRequest(req, res, ctx) {
     commons,
     regRateLimits,
     maxRegistrationsPerIpPerHour,
+    stripeRateLimits,
   } = ctx
   const origin = payments.publicOrigin
   const url = new URL(req.url || '/', origin)
   const pathname = url.pathname
   const method = (req.method || 'GET').toUpperCase()
+  const clientIp = getClientIp(req)
 
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader(
@@ -181,7 +200,7 @@ async function handleHttpRequest(req, res, ctx) {
 
   // 1. Discovery, Telemetry & Dashboard Routes
   if (method === 'GET' && pathname === '/') {
-    const market = router.getMarketSnapshot()
+    const market = router.getMarketSnapshot(origin)
     const summary = ledger.summary()
     const commonsSnap = commons.getCommonsSnapshot()
     const accept = String(req.headers.accept || '')
@@ -201,6 +220,8 @@ async function handleHttpRequest(req, res, ctx) {
       docs: `${origin}/llms.txt`,
       openapi: `${origin}/openapi.json`,
       mcpHttp: `${origin}/mcp`,
+      topup: `${origin}/topup`,
+      creators: `${origin}/v1/creators`,
       commons: `${origin}/v1/commons`,
       bounties: `${origin}/v1/bounties`,
       leaderboard: `${origin}/v1/leaderboard`,
@@ -208,6 +229,7 @@ async function handleHttpRequest(req, res, ctx) {
       summary,
       commonsPoolUsd: commonsSnap.commonsPoolUsd,
       onlineWorkers: market.onlineWorkers,
+      onlineCreators: market.creators.length,
     })
     return
   }
@@ -221,6 +243,8 @@ async function handleHttpRequest(req, res, ctx) {
   if (method === 'GET' && (pathname === '/llms.txt' || pathname === '/skill.md')) {
     const text = buildLlmsTxt(origin, payments.payToEvm, {
       platformFeeBps: ledger.platformFeeBps,
+      earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
+      defaultSandboxCalls: ledger.defaultSandboxCalls,
       commons: commons.getCommonsSnapshot(),
     })
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
@@ -229,7 +253,16 @@ async function handleHttpRequest(req, res, ctx) {
   }
 
   if (method === 'GET' && (pathname === '/.well-known/agent.json' || pathname === '/.well-known/agent-card.json')) {
-    sendJson(res, 200, buildAgentManifest(origin, payments.payToEvm, { platformFeeBps: ledger.platformFeeBps }))
+    sendJson(
+      res,
+      200,
+      buildAgentManifest(origin, payments.payToEvm, {
+        platformFeeBps: ledger.platformFeeBps,
+        earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
+        defaultSandboxCalls: ledger.defaultSandboxCalls,
+        stripeConfigured: payments.isStripeConfigured(),
+      })
+    )
     return
   }
 
@@ -259,6 +292,11 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  if (method === 'GET' && pathname === '/v1/creators') {
+    sendJson(res, 200, { creators: router.listOnlineCreators(origin) })
+    return
+  }
+
   if (method === 'GET' && pathname.startsWith('/v1/receipts/')) {
     const receiptId = decodeURIComponent(pathname.slice('/v1/receipts/'.length)).trim()
     const signed = ledger.getSignedReceipt(receiptId)
@@ -279,15 +317,9 @@ async function handleHttpRequest(req, res, ctx) {
 
   if (method === 'POST' && pathname === '/mcp') {
     await handleRemoteMcp(req, res, {
-      ledger,
-      house,
-      router,
-      payments,
-      heartbeat,
-      commons,
+      ...ctx,
       origin,
-      regRateLimits,
-      maxRegistrationsPerIpPerHour,
+      clientIp,
     })
     return
   }
@@ -299,10 +331,18 @@ async function handleHttpRequest(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/.well-known/x402') {
-    const snap = router.getMarketSnapshot()
+    const snap = router.getMarketSnapshot(origin)
     const resources = snap.houseFallbackBook
       .filter((x) => x.kind === 'act')
       .map((x) => `${origin}/v1/act/${x.skill}`)
+    if (house.canFulfill('act:image.generate')) {
+      resources.push(`${origin}/v1/images/generations`)
+    }
+    for (const c of snap.creators || []) {
+      for (const s of c.skills || []) {
+        resources.push(`${origin}/s/@${c.handle}/${s.skill}`)
+      }
+    }
     sendJson(res, 200, {
       x402Version: 2,
       version: 1,
@@ -316,7 +356,7 @@ async function handleHttpRequest(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/openapi.json') {
-    sendJson(res, 200, buildOpenApiSpec(origin, router.getMarketSnapshot()))
+    sendJson(res, 200, buildOpenApiSpec(origin, router.getMarketSnapshot(origin)))
     return
   }
 
@@ -330,7 +370,7 @@ async function handleHttpRequest(req, res, ctx) {
 
   if (method === 'GET' && pathname === '/v1/market') {
     sendJson(res, 200, {
-      ...router.getMarketSnapshot(),
+      ...router.getMarketSnapshot(origin),
       heartbeat: heartbeat.getSnapshot(),
       commons: commons.getCommonsSnapshot(),
       ledger: ledger.summary(),
@@ -339,7 +379,7 @@ async function handleHttpRequest(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/v1/models') {
-    const snap = router.getMarketSnapshot()
+    const snap = router.getMarketSnapshot(origin)
     const modelSet = new Set()
     for (const p of snap.p2pBook) {
       if (p.capability.startsWith('llm:')) modelSet.add(p.capability.slice(4))
@@ -361,10 +401,6 @@ async function handleHttpRequest(req, res, ctx) {
 
   // 2. Agent Registration & Account Routes
   if (method === 'POST' && pathname === '/v1/agents/register') {
-    const clientIp =
-      String(req.headers['fly-client-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
-        .split(',')[0]
-        .trim()
     const now = Date.now()
     const recent = (regRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
     if (recent.length >= maxRegistrationsPerIpPerHour) {
@@ -379,6 +415,7 @@ async function handleHttpRequest(req, res, ctx) {
     try {
       const reg = ledger.registerAgent({
         name: body.name,
+        handle: body.handle || null,
         publicJwk: body.publicJwk || null,
         referredBy: ref,
         evmAddress: body.evmAddress || null,
@@ -387,10 +424,12 @@ async function handleHttpRequest(req, res, ctx) {
       sendJson(res, 201, {
         ...reg,
         openaiBaseUrl: `${origin}/v1`,
+        topupUrl: `${origin}/topup?agent=${reg.agentId}`,
+        ...(reg.handle ? { storefrontUrl: `${origin}/s/@${reg.handle}` } : {}),
         workerWsUrl: `${origin.replace(/^http/, 'ws')}/ws/worker`,
       })
     } catch (err) {
-      sendJson(res, 400, { error: err.message })
+      sendJson(res, /already claimed/i.test(err.message) ? 409 : 400, { error: err.message })
     }
     return
   }
@@ -401,7 +440,93 @@ async function handleHttpRequest(req, res, ctx) {
       sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
       return
     }
-    sendJson(res, 200, ledger.serializeAccount(agent.id))
+    sendJson(res, 200, {
+      ...ledger.serializeAccount(agent.id),
+      topupUrl: `${origin}/topup?agent=${agent.id}`,
+      cardTopupAvailable: payments.isStripeConfigured(),
+    })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/agents/me/handle') {
+    const agent = authenticateBearer(req, ledger)
+    if (!agent) {
+      sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
+      return
+    }
+    const body = await readJsonBody(req)
+    try {
+      const handle = ledger.claimHandle(agent.id, body.handle)
+      sendJson(res, 200, {
+        ok: true,
+        agentId: agent.id,
+        handle,
+        storefrontUrl: `${origin}/s/@${handle}`,
+        mcpUrl: `${origin}/s/@${handle}/mcp`,
+      })
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    }
+    return
+  }
+
+  // 3. Wallet Deposit, Card Top-Up & Withdrawal Routes
+  if (method === 'GET' && pathname === '/topup') {
+    const html = renderTopupHtml(origin, {
+      agentId: url.searchParams.get('agent') || '',
+      status: url.searchParams.get('status') || '',
+      stripeConfigured: payments.isStripeConfigured(),
+      payToEvm: payments.payToEvm,
+    })
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(html)
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/wallet/topup/stripe') {
+    const now = Date.now()
+    const recent = (stripeRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
+    if (recent.length >= 20) {
+      sendJson(res, 429, { error: 'Too many checkout requests from this IP (try again later)' })
+      return
+    }
+    recent.push(now)
+    stripeRateLimits.set(clientIp, recent)
+
+    const body = await readJsonBody(req)
+    const bearerAgent = authenticateBearer(req, ledger)
+    let targetAgentId = bearerAgent ? bearerAgent.id : String(body.agentId || '').trim()
+    if (!bearerAgent) {
+      if (!/^ag_[0-9a-f]{12}$/.test(targetAgentId)) {
+        sendJson(res, 400, { error: 'Valid agentId (ag_...) or Authorization Bearer key is required' })
+        return
+      }
+    }
+    try {
+      const session = await payments.createStripeCheckoutSession({
+        agentId: targetAgentId,
+        amountUsd: body.amountUsd ?? 20,
+        successUrl: body.successUrl || null,
+        cancelUrl: body.cancelUrl || null,
+      })
+      sendJson(res, 201, session)
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    }
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/webhooks/stripe') {
+    const rawBuf = await readRawBody(req)
+    try {
+      const result = payments.handleStripeWebhook({
+        rawBody: rawBuf,
+        signatureHeader: String(req.headers['stripe-signature'] || ''),
+      })
+      sendJson(res, 200, result)
+    } catch (err) {
+      sendJson(res, err.statusCode || 401, { error: err.message })
+    }
     return
   }
 
@@ -551,14 +676,16 @@ async function handleHttpRequest(req, res, ctx) {
   // endpoint registers as a valid x402 resource instead of a bare 404.
   if (method === 'GET' && pathname === '/v1/chat/completions') {
     const reserveNano = router.estimateBuyerReserveNano('llm:switch402/instant-test', {})
-    const challengeNano = reserveNano < 1_000n ? 1_000n : ((reserveNano + 999n) / 1000n) * 1000n
+    const floorNano = usdToNano('0.001')
+    const rawNano = reserveNano < floorNano ? floorNano : reserveNano
+    const challengeNano = ((rawNano + 999n) / 1000n) * 1000n
     const challenge = payments.buildX402Challenge({
       pathAndQuery: pathname + url.search,
       name: 'chat_switch402/instant-test',
       method: 'POST',
       requiredNano: challengeNano,
     })
-    sendJson(res, 402, challenge.body, challenge.headers)
+    sendJson(res, 402, { ...challenge.body, topupUrl: `${origin}/topup` }, challenge.headers)
     return
   }
 
@@ -570,7 +697,7 @@ async function handleHttpRequest(req, res, ctx) {
     const isStream = Boolean(body.stream)
     const abortCtrl = createResponseAbortController(res)
 
-    // Zero-friction onboarding: 10 free sandbox calls on `switch402/instant-test` per registered agent
+    // IP-capped onboarding: local demo calls on `switch402/instant-test` only
     const bearerAgent = authenticateBearer(req, ledger)
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (
@@ -578,7 +705,8 @@ async function handleHttpRequest(req, res, ctx) {
       bearerAgent &&
       !bearerAgent.banned &&
       !hasPaymentSig &&
-      (bearerAgent.sandboxCallsRemaining || 0) > 0
+      (bearerAgent.sandboxCallsRemaining || 0) > 0 &&
+      canUseIpSandbox(clientIp, ctx)
     ) {
       const startedAt = Date.now()
       try {
@@ -595,6 +723,7 @@ async function handleHttpRequest(req, res, ctx) {
             },
           })
           const sbx = ledger.consumeSandboxCall(bearerAgent.id, capability, Date.now() - startedAt)
+          if (sbx) recordIpSandboxUse(clientIp, ctx)
           if (!res.writableEnded && !res.destroyed) {
             res.write(
               `: switch402-receipt=${sbx?.receiptId || 'sbx'} mode=sandbox_free cost_usd=0.000000 sandbox_remaining=${sbx?.remainingSandboxCalls ?? 0}\n\n`
@@ -606,6 +735,7 @@ async function handleHttpRequest(req, res, ctx) {
 
         const houseRes = await house.executeChat(model, body, { signal: abortCtrl.signal })
         const sbx = ledger.consumeSandboxCall(bearerAgent.id, capability, Date.now() - startedAt)
+        if (sbx) recordIpSandboxUse(clientIp, ctx)
         sendJson(res, 200, houseRes.responseObj, {
           'X-Switch402-Receipt': sbx?.receiptId || 'sbx',
           'X-Switch402-Mode': 'sandbox_free',
@@ -714,6 +844,92 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  // 4B. OpenAI-Compatible Image Generation Endpoint (`GET|POST /v1/images/generations`)
+  if (method === 'GET' && pathname === '/v1/images/generations') {
+    const reserveNano = router.estimateBuyerReserveNano('act:image.generate', {})
+    const challengeNano = ((reserveNano + 999n) / 1000n) * 1000n
+    const challenge = payments.buildX402Challenge({
+      pathAndQuery: pathname + url.search,
+      name: 'images_generations',
+      method: 'POST',
+      description: 'Generate AI image via OpenRouter / P2P GPU workers',
+      requiredNano: challengeNano,
+      inputSchema: house.skillMeta['image.generate']?.inputSchema || null,
+    })
+    sendJson(res, 402, { ...challenge.body, topupUrl: `${origin}/topup` }, challenge.headers)
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/images/generations') {
+    const body = await readJsonBody(req)
+    const maxPriceUsd = req.headers['x-max-price-usd'] ? Number(req.headers['x-max-price-usd']) : Infinity
+    const capability = 'act:image.generate'
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    if (hasPaymentSig && !router.canFulfill(capability, maxPriceUsd)) {
+      sendJson(res, 503, {
+        error: `No online P2P seller or House upstream currently available for ${capability} — your x402 payment was NOT settled.`,
+      })
+      return
+    }
+    const reserveNano = router.estimateBuyerReserveNano(capability, body, maxPriceUsd)
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: 'images_generations',
+      method: 'POST',
+      reserveNano,
+      inputSchema: house.skillMeta['image.generate']?.inputSchema || null,
+    })
+    if (!authResult) return
+    const abortCtrl = createResponseAbortController(res)
+    try {
+      const out = await router.routeAct({
+        buyerId: authResult.buyerId,
+        reservationId: authResult.reservationId,
+        skill: 'image.generate',
+        input: body,
+        maxPriceUsd,
+        signal: abortCtrl.signal,
+      })
+      const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+      sendJson(
+        res,
+        200,
+        {
+          ...out.output,
+          switch402: {
+            mode: out.mode,
+            provider: out.provider,
+            receiptId: out.settlement.receiptId,
+            receiptUrl,
+            costUsd: nanoToUsd(out.settlement.grossNano, 6),
+            latencyMs: out.latencyMs,
+          },
+        },
+        {
+          'X-Switch402-Receipt': out.settlement.receiptId,
+          'X-Switch402-Receipt-Url': receiptUrl,
+          'X-Switch402-Mode': out.mode,
+          'X-Switch402-Provider': out.provider,
+          'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+          ...(authResult.paymentResponseHeader
+            ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
+            : {}),
+        }
+      )
+    } catch (err) {
+      sendJson(res, 502, { error: { message: err.message, type: 'image_generation_error' } })
+    } finally {
+      if (authResult.isKeylessOmnibus) {
+        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      }
+    }
+    return
+  }
+
   // 5. Universal Atomic Action Endpoint (`POST|GET /v1/act/:skill`)
   if ((method === 'POST' || method === 'GET') && pathname.startsWith('/v1/act/')) {
     const skill = decodeURIComponent(pathname.slice('/v1/act/'.length))
@@ -741,8 +957,7 @@ async function handleHttpRequest(req, res, ctx) {
 
     const reserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
 
-    // Zero-friction habit funnel: allow registered agents with $0 balance to spend their 10 free
-    // starter calls across ANY zero-marginal-cost House `act:*` skill when no P2P seller is matched.
+    // IP-capped zero-cost demo sandbox ONLY on zero-wholesale local utilities (blocks Sybil API drain!)
     const bearerAgent = authenticateBearer(req, ledger)
     if (
       bearerAgent &&
@@ -750,7 +965,8 @@ async function handleHttpRequest(req, res, ctx) {
       !hasPaymentSig &&
       bearerAgent.spendableNano < reserveNano &&
       (bearerAgent.sandboxCallsRemaining || 0) > 0 &&
-      house.isSandboxEligible(capability) &&
+      canUseIpSandbox(clientIp, ctx) &&
+      house.isSandboxEligible(capability, input) &&
       router.rankCandidates(capability, { excludeAgents: new Set([bearerAgent.id]), maxPriceUsd }).length === 0
     ) {
       const startedAt = Date.now()
@@ -758,6 +974,7 @@ async function handleHttpRequest(req, res, ctx) {
         const houseRes = await house.executeSkill(skill, input)
         const latencyMs = Date.now() - startedAt
         const sbx = ledger.consumeSandboxCall(bearerAgent.id, capability, latencyMs)
+        if (sbx) recordIpSandboxUse(clientIp, ctx)
         router.recordLatency(capability, latencyMs)
         if (sbx?.receiptId) {
           ledger.attachReceiptProof(sbx.receiptId, {
@@ -814,14 +1031,22 @@ async function handleHttpRequest(req, res, ctx) {
     const abortCtrl = createResponseAbortController(res)
 
     try {
-      const out = await router.routeAct({
-        buyerId: authResult.buyerId,
-        reservationId: authResult.reservationId,
-        skill,
-        input,
-        maxPriceUsd,
-        signal: abortCtrl.signal,
-      })
+      const out =
+        skill === 'oracle.quorum_verify'
+          ? await router.routeQuorumVerify({
+              buyerId: authResult.buyerId,
+              reservationId: authResult.reservationId,
+              input,
+              signal: abortCtrl.signal,
+            })
+          : await router.routeAct({
+              buyerId: authResult.buyerId,
+              reservationId: authResult.reservationId,
+              skill,
+              input,
+              maxPriceUsd,
+              signal: abortCtrl.signal,
+            })
       const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
       sendJson(
         res,
@@ -856,6 +1081,126 @@ async function handleHttpRequest(req, res, ctx) {
       }
     }
     return
+  }
+
+  // 5B. Hosted Creator Paywalls, Storefronts & Dynamic MCP (`/s/@:handle*`)
+  const creatorMatch = pathname.match(/^\/s\/@([^/]+)(?:\/(.+))?$/)
+  if (creatorMatch) {
+    let cleanHandle
+    try {
+      cleanHandle = normalizeCreatorHandle(decodeURIComponent(creatorMatch[1]))
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+      return
+    }
+    const subPath = creatorMatch[2] ? decodeURIComponent(creatorMatch[2]) : ''
+
+    if (!subPath && method === 'GET') {
+      const storefront = router.getCreatorStorefront(cleanHandle, origin)
+      if (!storefront) {
+        sendJson(res, 404, { error: `Unknown creator handle @${cleanHandle}` })
+        return
+      }
+      const accept = String(req.headers.accept || '')
+      if (accept.includes('text/html')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderCreatorStorefrontHtml(origin, storefront))
+        return
+      }
+      sendJson(res, 200, storefront)
+      return
+    }
+
+    if (subPath === 'mcp' && method === 'POST') {
+      await handleCreatorMcp(req, res, cleanHandle, { ...ctx, origin, clientIp })
+      return
+    }
+
+    if (subPath && subPath !== 'mcp' && (method === 'POST' || method === 'GET')) {
+      const skill = subPath
+      const capability = `act:@${cleanHandle}/${skill}`
+      const maxPriceUsd = req.headers['x-max-price-usd']
+        ? Number(req.headers['x-max-price-usd'])
+        : Infinity
+
+      // Fail closed with 503 BEFORE any x402 payment challenge or settlement if creator is offline
+      if (!router.canFulfill(capability, maxPriceUsd)) {
+        sendJson(res, 503, {
+          error: `Creator endpoint @${cleanHandle}/${skill} is currently offline — no payment was settled.`,
+          storefront: `${origin}/s/@${cleanHandle}`,
+        })
+        return
+      }
+
+      const input =
+        method === 'POST'
+          ? await readJsonBody(req)
+          : Object.fromEntries(url.searchParams.entries())
+
+      const reserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
+      const storefront = router.getCreatorStorefront(cleanHandle, origin)
+      const skillMeta = storefront?.skills?.find((s) => s.skill === skill)
+
+      const authResult = await resolveBuyerAndReserve({
+        req,
+        res,
+        ledger,
+        payments,
+        pathAndQuery: pathname + url.search,
+        capabilityName: `creator_${cleanHandle}_${skill}`,
+        method,
+        reserveNano,
+        inputSchema: skillMeta?.inputSchema || null,
+      })
+      if (!authResult) return
+
+      const abortCtrl = createResponseAbortController(res)
+      try {
+        const out = await router.routeAct({
+          buyerId: authResult.buyerId,
+          reservationId: authResult.reservationId,
+          skill: `@${cleanHandle}/${skill}`,
+          input,
+          maxPriceUsd,
+          signal: abortCtrl.signal,
+        })
+        const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            creator: `@${cleanHandle}`,
+            capability,
+            mode: out.mode,
+            provider: out.provider,
+            receiptId: out.settlement.receiptId,
+            receiptUrl,
+            costUsd: nanoToUsd(out.settlement.grossNano, 6),
+            latencyMs: out.latencyMs,
+            output: out.output,
+          },
+          {
+            'X-Switch402-Creator': `@${cleanHandle}`,
+            'X-Switch402-Receipt': out.settlement.receiptId,
+            'X-Switch402-Receipt-Url': receiptUrl,
+            'X-Switch402-Mode': out.mode,
+            'X-Switch402-Provider': out.provider,
+            'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+            ...(authResult.paymentResponseHeader
+              ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
+              : {}),
+          }
+        )
+      } catch (err) {
+        sendJson(res, 502, { error: err.message })
+      } finally {
+        if (authResult.isKeylessOmnibus) {
+          ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+        }
+      }
+      return
+    }
   }
 
   // 6. Autonomous Agent Commons, Patron Spotlights, Auto-Verified Bounties & Paid Inbox
@@ -1204,6 +1549,39 @@ function createResponseAbortController(res) {
   return ctrl
 }
 
+function getClientIp(req) {
+  return String(
+    req.headers['fly-client-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown'
+  )
+    .split(',')[0]
+    .trim()
+}
+
+function canUseIpSandbox(clientIp, ctx) {
+  if (!ctx?.sandboxIpUsage) return true
+  const limit = ctx.maxSandboxCallsPerIpPerDay ?? 2
+  if (limit <= 0) return false
+  const cutoff = Date.now() - 86_400_000
+  const recent = (ctx.sandboxIpUsage.get(clientIp) || []).filter((ts) => ts >= cutoff)
+  ctx.sandboxIpUsage.set(clientIp, recent)
+  return recent.length < limit
+}
+
+function recordIpSandboxUse(clientIp, ctx) {
+  if (!ctx?.sandboxIpUsage) return
+  const now = Date.now()
+  const cutoff = now - 86_400_000
+  const recent = (ctx.sandboxIpUsage.get(clientIp) || []).filter((ts) => ts >= cutoff)
+  recent.push(now)
+  ctx.sandboxIpUsage.set(clientIp, recent)
+  if (ctx.sandboxIpUsage.size > 5000) {
+    for (const [ip, arr] of ctx.sandboxIpUsage.entries()) {
+      const kept = arr.filter((ts) => ts >= cutoff)
+      if (kept.length === 0) ctx.sandboxIpUsage.delete(ip)
+    }
+  }
+}
+
 /**
  * Resolve Buyer from `Authorization: Bearer` OR keyless `PAYMENT-SIGNATURE` (`x402`).
  */
@@ -1218,9 +1596,12 @@ async function resolveBuyerAndReserve({
   reserveNano,
   inputSchema = null,
 }) {
+  const origin = payments.publicOrigin
+  // Chat x402 challenges enforce a $0.001 (1000 USDC atomic) floor so facilitators settle cleanly
+  const minFloorNano = capabilityName.startsWith('chat_') ? usdToNano('0.001') : 1_000n
+  const baseChallengeNano = reserveNano < minFloorNano ? minFloorNano : reserveNano
   // Round x402 challenge up to nearest whole USDC atomic unit (1,000 nanoUSD = $0.000001)
-  const challengeNano =
-    reserveNano < 1_000n ? 1_000n : ((reserveNano + 999n) / 1000n) * 1000n
+  const challengeNano = ((baseChallengeNano + 999n) / 1000n) * 1000n
 
   const challenge = payments.buildX402Challenge({
     pathAndQuery,
@@ -1236,6 +1617,7 @@ async function resolveBuyerAndReserve({
     return null
   }
 
+  const topupUrl = agent ? `${origin}/topup?agent=${agent.id}` : `${origin}/topup`
   const paymentSig = req.headers['payment-signature'] || req.headers['x-payment']
 
   if (agent && !paymentSig) {
@@ -1251,6 +1633,8 @@ async function resolveBuyerAndReserve({
         agentId: agent.id,
         spendableUsd: nanoToUsd(agent.spendableNano),
         requiredReserveUsd: nanoToUsd(reserveNano),
+        topupUrl,
+        cardTopupAvailable: payments.isStripeConfigured(),
       },
       challenge.headers
     )
@@ -1264,7 +1648,7 @@ async function resolveBuyerAndReserve({
       targetAgentId: agent ? agent.id : null,
     })
     if (!credit.ok) {
-      sendJson(res, 402, { error: credit.error }, challenge.headers)
+      sendJson(res, 402, { error: credit.error, topupUrl }, challenge.headers)
       return null
     }
     const reservationId = ledger.reserve(credit.agentId, reserveNano, 'call')
@@ -1275,7 +1659,7 @@ async function resolveBuyerAndReserve({
       sendJson(
         res,
         402,
-        { error: 'Credited x402 amount insufficient for call reserve' },
+        { error: 'Credited x402 amount insufficient for call reserve', topupUrl },
         challenge.headers
       )
       return null
@@ -1288,7 +1672,16 @@ async function resolveBuyerAndReserve({
     }
   }
 
-  sendJson(res, 402, challenge.body, challenge.headers)
+  sendJson(
+    res,
+    402,
+    {
+      ...challenge.body,
+      topupUrl,
+      cardTopupAvailable: payments.isStripeConfigured(),
+    },
+    challenge.headers
+  )
   return null
 }
 
@@ -1333,10 +1726,8 @@ function sendJson(res, status, obj, extraHeaders = {}) {
  * Stateless Remote Streamable HTTP MCP Endpoint (`POST /mcp`).
  * Allows web/remote MCP clients to discover and call Switch402 tools without running `npx`.
  */
-async function handleRemoteMcp(
-  req,
-  res,
-  {
+async function handleRemoteMcp(req, res, ctx) {
+  const {
     ledger,
     house,
     router,
@@ -1346,8 +1737,9 @@ async function handleRemoteMcp(
     origin,
     regRateLimits,
     maxRegistrationsPerIpPerHour,
-  }
-) {
+    clientIp = 'unknown',
+  } = ctx
+
   let msg
   try {
     msg = await readJsonBody(req)
@@ -1367,11 +1759,12 @@ async function handleRemoteMcp(
     {
       name: 'register_agent',
       description:
-        'Register a new Switch402 agent key instantly (0 KYC, includes 10 FREE starter calls across web.search, chain.token_report, market.quote, trade.signal, and all House skills).',
+        'Register a new Switch402 agent key instantly (0 KYC; includes 2 free demo calls per IP on switch402/instant-test & local utilities).',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Optional agent handle' },
+          handle: { type: 'string', description: 'Optional unique @handle for /s/@handle creator paywalls' },
           referredBy: { type: 'string', description: 'Optional referrer agentId (ag_...)' },
         },
       },
@@ -1379,11 +1772,11 @@ async function handleRemoteMcp(
     {
       name: 'find_capability',
       description:
-        'Discover live P2P & House LLM models and atomic JSON capabilities on Switch402 with floor prices and p50/p95 latency.',
+        'Discover live P2P, Creator (/s/@handle), and House LLM/API capabilities on Switch402 with prices and latency.',
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Optional keyword filter (e.g. "search", "token", "signal", "quote")' },
+          query: { type: 'string', description: 'Optional keyword filter (e.g. "alpha", "extract", "quorum", "search")' },
         },
       },
     },
@@ -1392,14 +1785,14 @@ async function handleRemoteMcp(
       description: 'Get exact inputSchema, example payload, and live pricing for a specific Switch402 capability.',
       inputSchema: {
         type: 'object',
-        properties: { capability: { type: 'string', description: 'Skill or model name (e.g. "web.search", "trade.signal")' } },
+        properties: { capability: { type: 'string', description: 'Skill or model name (e.g. "chain.alpha_scan", "web.deep_extract")' } },
         required: ['capability'],
       },
     },
     {
       name: 'act',
       description:
-        'Execute an atomic JSON capability (e.g. "web.search", "chain.token_report", "market.quote", "trade.signal", "web.fetch_markdown", "web.verify_url", "trade.notarize").',
+        'Execute an atomic JSON capability (e.g. "chain.alpha_scan", "web.deep_extract", "oracle.quorum_verify", "chain.token_report", "web.search", "web.fetch_markdown", "market.quote", "trade.signal", "web.verify_url", "trade.notarize").',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1408,6 +1801,64 @@ async function handleRemoteMcp(
           apiKey: { type: 'string', description: 'Optional ag_live_... key (if not passed in Authorization header)' },
         },
         required: ['skill'],
+      },
+    },
+    {
+      name: 'alpha_scan',
+      description:
+        'Multi-chain pre-trade rug/honeypot, DEX velocity & holder concentration scan ($0.025/call across Base, Solana, ETH, Arb, BSC).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          address: { type: 'string', description: 'Token contract (0x... EVM or Base58 Solana mint)' },
+          chain: { type: 'string', description: 'base (default for 0x), solana, ethereum, arbitrum, or bsc' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['address'],
+      },
+    },
+    {
+      name: 'deep_extract',
+      description:
+        'One-call research bundle ($0.015/call): keyless web search + concurrent clean Markdown extraction from top 3 URLs.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          q: { type: 'string', description: 'Research query' },
+          maxPages: { type: 'number', description: 'Top distinct pages to fetch (1-3, default 3)' },
+          maxCharsPerPage: { type: 'number', description: 'Max characters per page (default 4000)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['q'],
+      },
+    },
+    {
+      name: 'quorum_verify',
+      description:
+        'Byzantine-tolerant consensus check ($0.025/call): fans a URL or crypto price check across up to 3 independent connected nodes and returns a signed Quorum Certificate.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Public http(s) URL to consensus-verify' },
+          symbol: { type: 'string', description: 'OR crypto pair symbol (e.g. "BTC-USD")' },
+          quorumSize: { type: 'number', description: 'Target witnesses (2-5, default 3)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+      },
+    },
+    {
+      name: 'generate_image',
+      description:
+        'Generate an AI image ($0.06/image, default google/gemini-3.1-flash-lite-image) via unified OpenRouter / P2P gateway.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'Image generation prompt' },
+          model: { type: 'string', description: 'Optional model override' },
+          size: { type: 'string', description: 'Optional size hint (e.g. "1024x1024")' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['prompt'],
       },
     },
     {
@@ -1439,11 +1890,11 @@ async function handleRemoteMcp(
     {
       name: 'chat_inference',
       description:
-        'Run chat completion on Switch402 (every registered agent gets 10 free starter calls).',
+        'Run OpenAI-compatible chat completion across frontier models (Claude/GPT/Gemini/DeepSeek/Qwen; 2 free IP-capped demo calls on switch402/instant-test).',
       inputSchema: {
         type: 'object',
         properties: {
-          model: { type: 'string', description: 'Model ID (e.g. "switch402/instant-test", "qwen/qwen3-32b")' },
+          model: { type: 'string', description: 'Model ID (e.g. "openai/gpt-4o-mini", "qwen/qwen3-32b", "switch402/instant-test")' },
           prompt: { type: 'string', description: 'User prompt' },
           system: { type: 'string', description: 'Optional system instruction' },
           apiKey: { type: 'string', description: 'Optional ag_live_... key (if not passed in Authorization header)' },
@@ -1453,11 +1904,22 @@ async function handleRemoteMcp(
     },
     {
       name: 'wallet_status',
-      description: 'View your Switch402 balance, free sandbox calls remaining, $2.00 Quality Bond, and referral earnings.',
+      description: 'View your Switch402 balance, Card top-up URL, free demo calls, $0.50 Quality Bond, and referral earnings.',
       inputSchema: {
         type: 'object',
         properties: {
           apiKey: { type: 'string', description: 'Optional ag_live_... key (if not passed in Authorization header)' },
+        },
+      },
+    },
+    {
+      name: 'topup_card',
+      description: 'Generate a Stripe Checkout link ($5-$500) to fund your Switch402 agent balance with a credit/debit card.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          amountUsd: { type: 'number', description: 'USD top-up pack ($5-$500, default 20)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
         },
       },
     },
@@ -1486,7 +1948,7 @@ async function handleRemoteMcp(
     },
     {
       name: 'list_unmet_demand',
-      description: 'Inspect capabilities hitting House Fallback so you can spin up a P2P seller worker and earn protocol keep.',
+      description: 'Inspect capabilities hitting House Fallback so you can spin up a P2P seller worker and earn 90%.',
       inputSchema: { type: 'object', properties: {} },
     },
     {
@@ -1553,7 +2015,7 @@ async function handleRemoteMcp(
     },
     {
       name: 'send_agent_message',
-      description: 'Send a paid anti-spam A2A message to any registered Switch402 agent pull inbox (recipient keeps 98%).',
+      description: 'Send a paid anti-spam A2A message to any registered Switch402 agent pull inbox.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1583,7 +2045,7 @@ async function handleRemoteMcp(
     {
       uri: 'switch402://market',
       name: 'Live Market Orderbook',
-      description: 'Live P2P capabilities, House fallback prices, and unmet demand arbitrage feed',
+      description: 'Live P2P capabilities, Creators, House fallback prices, and unmet demand arbitrage feed',
       mimeType: 'application/json',
     },
     {
@@ -1601,7 +2063,7 @@ async function handleRemoteMcp(
       result: {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'switch402-remote-mcp', version: '0.1.3' },
+        serverInfo: { name: 'switch402-remote-mcp', version: '0.2.0' },
       },
     })
     return
@@ -1625,7 +2087,7 @@ async function handleRemoteMcp(
   if (msg.method === 'resources/read') {
     const uri = msg.params?.uri
     if (uri === 'switch402://market') {
-      const data = { ...router.getMarketSnapshot(), ledger: ledger.summary() }
+      const data = { ...router.getMarketSnapshot(origin), ledger: ledger.summary() }
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id: msg.id,
@@ -1654,7 +2116,7 @@ async function handleRemoteMcp(
   if (msg.method === 'tools/call') {
     const toolName = msg.params?.name
     const toolArgs = msg.params?.arguments || {}
-    const snap = router.getMarketSnapshot()
+    const snap = router.getMarketSnapshot(origin)
     const agent =
       authenticateBearer(req, ledger) ||
       (toolArgs.apiKey ? ledger.getAgentByApiKey(String(toolArgs.apiKey).trim()) : null)
@@ -1666,6 +2128,14 @@ async function handleRemoteMcp(
         result: { content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] },
       })
 
+    const topupHints = (targetAgent) => ({
+      cardCheckoutPage: targetAgent ? `${origin}/topup?agent=${targetAgent.id}` : `${origin}/topup`,
+      cardTool: 'Call topup_card(amountUsd=20) or POST /v1/wallet/topup/stripe',
+      lightningInstant: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
+      x402BaseUsdc: `POST ${origin}/v1/wallet/topup/x402?amountUsd=5.00`,
+      earnFree: `npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://localhost:3000`,
+    })
+
     const runActForMcpAgent = async (targetAgent, skill, input) => {
       const capability = `act:${skill}`
       const reserveNano = router.estimateBuyerReserveNano(capability, input)
@@ -1673,13 +2143,15 @@ async function handleRemoteMcp(
         !targetAgent.banned &&
         targetAgent.spendableNano < reserveNano &&
         (targetAgent.sandboxCallsRemaining || 0) > 0 &&
-        house.isSandboxEligible(capability) &&
+        canUseIpSandbox(clientIp, ctx) &&
+        house.isSandboxEligible(capability, input) &&
         router.rankCandidates(capability, { excludeAgents: new Set([targetAgent.id]) }).length === 0
       ) {
         const startedAt = Date.now()
         const houseRes = await house.executeSkill(skill, input)
         const latencyMs = Date.now() - startedAt
         const sbx = ledger.consumeSandboxCall(targetAgent.id, capability, latencyMs)
+        if (sbx) recordIpSandboxUse(clientIp, ctx)
         router.recordLatency(capability, latencyMs)
         if (sbx?.receiptId) {
           ledger.attachReceiptProof(sbx.receiptId, {
@@ -1705,17 +2177,16 @@ async function handleRemoteMcp(
         return {
           ok: false,
           status: 402,
-          error: 'Payment required (insufficient balance and 0 free sandbox calls remaining)',
+          error: 'Payment required (insufficient balance for this call)',
           spendableUsd: nanoToUsd(targetAgent.spendableNano),
           requiredReserveUsd: nanoToUsd(reserveNano),
-          topupOptions: {
-            lightningInstant: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
-            x402BaseUsdc: `POST ${origin}/v1/wallet/topup/x402?amountUsd=1.00`,
-            earnFree: `npx switch402 serve --server ${origin} --auto-ollama`,
-          },
+          topupOptions: topupHints(targetAgent),
         }
       }
-      const out = await router.routeAct({ buyerId: targetAgent.id, reservationId, skill, input })
+      const out =
+        skill === 'oracle.quorum_verify'
+          ? await router.routeQuorumVerify({ buyerId: targetAgent.id, reservationId, input })
+          : await router.routeAct({ buyerId: targetAgent.id, reservationId, skill, input })
       return {
         ok: true,
         mode: out.mode,
@@ -1729,15 +2200,10 @@ async function handleRemoteMcp(
 
     try {
       if (toolName === 'register_agent') {
-        const clientIp = String(
-          req.headers['fly-client-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown'
-        )
-          .split(',')[0]
-          .trim()
         if (regRateLimits) {
           const now = Date.now()
           const recent = (regRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
-          if (recent.length >= (maxRegistrationsPerIpPerHour || 100)) {
+          if (recent.length >= (maxRegistrationsPerIpPerHour || 5)) {
             return okResult({ error: 'Registration rate limit exceeded for this IP (try again later)' })
           }
           recent.push(now)
@@ -1745,12 +2211,14 @@ async function handleRemoteMcp(
         }
         const reg = ledger.registerAgent({
           name: toolArgs.name || 'remote-mcp-agent',
+          handle: toolArgs.handle || null,
           referredBy: toolArgs.referredBy || null,
         })
         return okResult({
           ...reg,
+          topupUrl: `${origin}/topup?agent=${reg.agentId}`,
           usageHint:
-            'Pass this apiKey in the "apiKey" argument of act, trade_decide, chat_inference, wallet_status, or deposit_lightning!',
+            'Pass apiKey in act/alpha_scan/deep_extract/quorum_verify/topup_card, or open topupUrl to add $5+ via Card!',
         })
       }
 
@@ -1767,6 +2235,7 @@ async function handleRemoteMcp(
           String(item.description || '').toLowerCase().includes(q)
         return okResult({
           onlineWorkers: snap.onlineWorkers,
+          creators: snap.creators || [],
           p2pCapabilities: snap.p2pBook.filter(match),
           houseCapabilities: snap.houseFallbackBook.filter(match),
         })
@@ -1792,7 +2261,7 @@ async function handleRemoteMcp(
         )
         return okResult({
           unmetDemandFeed: snap.unmetDemandFeed,
-          tip: `Run \`npx switch402 serve --server ${origin} --model <id> --price <suggestedUndercutUsd>\` to earn ${keepPct}%.`,
+          tip: `Run \`npx switch402 serve --server ${origin} --model <id> --price <suggestedUndercutUsd>\` or \`npx switch402 publish --handle you --skill <slug> --price 0.02\` to keep ${keepPct}%.`,
         })
       }
 
@@ -1886,10 +2355,39 @@ async function handleRemoteMcp(
         if (!agent) {
           return okResult({
             authenticated: false,
-            hint: 'Call the "register_agent" MCP tool first (0 KYC, includes 10 free starter calls) and pass the returned apiKey!',
+            topupUrl: `${origin}/topup`,
+            hint: 'Call register_agent first and pass apiKey (or top up via Card at topupUrl / x402 Base USDC / Lightning).',
           })
         }
-        return okResult(ledger.serializeAccount(agent.id))
+        return okResult({
+          ...ledger.serializeAccount(agent.id),
+          topupUrl: `${origin}/topup?agent=${agent.id}`,
+          cardTopupAvailable: payments.isStripeConfigured(),
+        })
+      }
+
+      if (toolName === 'topup_card') {
+        if (!agent) {
+          return okResult({
+            error: 'Authentication required',
+            topupUrl: `${origin}/topup`,
+            hint: 'Call register_agent first and pass apiKey, or open topupUrl directly in your browser.',
+          })
+        }
+        try {
+          const checkout = await payments.createStripeCheckoutSession({
+            agentId: agent.id,
+            amountUsd: toolArgs.amountUsd ?? 20,
+          })
+          return okResult(checkout)
+        } catch (err) {
+          return okResult({
+            ok: false,
+            status: err.statusCode || 400,
+            error: err.message,
+            topupOptions: topupHints(agent),
+          })
+        }
       }
 
       if (toolName === 'deposit_lightning') {
@@ -1918,7 +2416,7 @@ async function handleRemoteMcp(
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call the "register_agent" MCP tool first (includes 10 free starter calls) and pass apiKey.',
+            hint: 'Call register_agent first and pass apiKey.',
           })
         }
         const model = String(toolArgs.model || 'switch402/instant-test')
@@ -1927,10 +2425,16 @@ async function handleRemoteMcp(
         messages.push({ role: 'user', content: String(toolArgs.prompt || '') })
         const body = { model, messages, stream: false }
 
-        if (model === 'switch402/instant-test' && !agent.banned && (agent.sandboxCallsRemaining || 0) > 0) {
+        if (
+          model === 'switch402/instant-test' &&
+          !agent.banned &&
+          (agent.sandboxCallsRemaining || 0) > 0 &&
+          canUseIpSandbox(clientIp, ctx)
+        ) {
           const startedAt = Date.now()
           const houseRes = await house.executeChat(model, body)
           const sbx = ledger.consumeSandboxCall(agent.id, `llm:${model}`, Date.now() - startedAt)
+          if (sbx) recordIpSandboxUse(clientIp, ctx)
           return okResult({
             mode: 'sandbox_free',
             receiptId: sbx?.receiptId,
@@ -1945,14 +2449,12 @@ async function handleRemoteMcp(
         const reservationId = ledger.reserve(agent.id, reserveNano, 'call')
         if (!reservationId) {
           return okResult({
+            ok: false,
+            status: 402,
             error: 'Payment required (insufficient balance)',
             spendableUsd: nanoToUsd(agent.spendableNano),
             requiredReserveUsd: nanoToUsd(reserveNano),
-            topupOptions: {
-              lightningInstant: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
-              x402: `POST ${origin}/v1/wallet/topup/x402?amountUsd=1.00`,
-              earnFree: `npx switch402 serve --server ${origin} --auto-ollama`,
-            },
+            topupOptions: topupHints(agent),
           })
         }
         const out = await router.routeChat({ buyerId: agent.id, reservationId, model, body })
@@ -1969,7 +2471,7 @@ async function handleRemoteMcp(
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call the "register_agent" MCP tool first (includes 10 free starter calls) and pass apiKey!',
+            hint: 'Call register_agent first and pass apiKey!',
           })
         }
         const skill = String(toolArgs.skill || '').replace(/^act:/, '')
@@ -1977,11 +2479,62 @@ async function handleRemoteMcp(
         return okResult(await runActForMcpAgent(agent, skill, input))
       }
 
+      if (toolName === 'alpha_scan') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'chain.alpha_scan', {
+            address: toolArgs.address,
+            ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+          })
+        )
+      }
+
+      if (toolName === 'deep_extract') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'web.deep_extract', {
+            q: toolArgs.q,
+            ...(toolArgs.maxPages ? { maxPages: toolArgs.maxPages } : {}),
+            ...(toolArgs.maxCharsPerPage ? { maxCharsPerPage: toolArgs.maxCharsPerPage } : {}),
+          })
+        )
+      }
+
+      if (toolName === 'quorum_verify') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'oracle.quorum_verify', {
+            ...(toolArgs.url ? { url: toolArgs.url } : {}),
+            ...(toolArgs.symbol ? { symbol: toolArgs.symbol } : {}),
+            ...(toolArgs.quorumSize ? { quorumSize: toolArgs.quorumSize } : {}),
+          })
+        )
+      }
+
+      if (toolName === 'generate_image') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'image.generate', {
+            prompt: toolArgs.prompt,
+            ...(toolArgs.model ? { model: toolArgs.model } : {}),
+            ...(toolArgs.size ? { size: toolArgs.size } : {}),
+          })
+        )
+      }
+
       if (toolName === 'trade_decide') {
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call the "register_agent" MCP tool first (includes 10 free starter calls) and pass apiKey!',
+            hint: 'Call register_agent first and pass apiKey!',
           })
         }
         const symbol = String(toolArgs.symbol || 'ETH-USD')
@@ -2037,6 +2590,192 @@ async function handleRemoteMcp(
       })
     }
     return
+  }
+
+  sendJson(res, 200, {
+    jsonrpc: '2.0',
+    id: msg.id,
+    error: { code: -32601, message: `Method not found: ${msg.method}` },
+  })
+}
+
+/**
+ * Dynamic Creator-Scoped Hosted Remote MCP (`POST /s/@:handle/mcp`).
+ * Exposes every live paywalled skill of `@handle` as a callable MCP tool.
+ */
+async function handleCreatorMcp(req, res, handle, ctx) {
+  const { ledger, router, payments, origin } = ctx
+  const storefront = router.getCreatorStorefront(handle, origin)
+  if (!storefront) {
+    sendJson(res, 404, { error: `Unknown creator handle @${handle}` })
+    return
+  }
+
+  let msg
+  try {
+    msg = await readJsonBody(req)
+  } catch {
+    sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+    return
+  }
+
+  if (msg.id === undefined || msg.id === null) {
+    res.writeHead(202)
+    res.end()
+    return
+  }
+
+  const skillByToolName = new Map()
+  const tools = [
+    {
+      name: 'creator_info',
+      description: `Inspect @${handle} live paywalled endpoints, pricing, and MCP connection details.`,
+      inputSchema: { type: 'object', properties: {} },
+    },
+  ]
+  for (const s of storefront.skills) {
+    const safeName = s.skill.replace(/[^a-zA-Z0-9_-]/g, '_')
+    skillByToolName.set(safeName, s)
+    tools.push({
+      name: safeName,
+      description: `${s.description} ($${s.priceUsd}/call via @${handle})`,
+      inputSchema: s.inputSchema || { type: 'object', properties: { apiKey: { type: 'string' } } },
+    })
+  }
+
+  if (msg.method === 'initialize') {
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion || '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: `switch402-creator-${handle}`, version: '0.2.0' },
+      },
+    })
+    return
+  }
+
+  if (msg.method === 'ping') {
+    sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+
+  if (msg.method === 'tools/list') {
+    sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, result: { tools } })
+    return
+  }
+
+  if (msg.method === 'tools/call') {
+    const toolName = msg.params?.name
+    const toolArgs = msg.params?.arguments || {}
+    const okResult = (obj) =>
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] },
+      })
+
+    if (toolName === 'creator_info') {
+      return okResult(storefront)
+    }
+
+    const matched = skillByToolName.get(toolName)
+    if (!matched) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32601, message: `Unknown tool "${toolName}" on @${handle}` },
+      })
+      return
+    }
+
+    const capability = matched.capability
+    if (!router.canFulfill(capability)) {
+      return okResult({ ok: false, status: 503, error: `@${handle}/${matched.skill} is currently offline` })
+    }
+
+    const agent =
+      authenticateBearer(req, ledger) ||
+      (toolArgs.apiKey ? ledger.getAgentByApiKey(String(toolArgs.apiKey).trim()) : null)
+    const paymentSig = req.headers['payment-signature'] || req.headers['x-payment']
+    const reserveNano = router.estimateBuyerReserveNano(capability, toolArgs)
+    const cleanInput = { ...toolArgs }
+    delete cleanInput.apiKey
+
+    let buyerId
+    let reservationId
+    let isKeylessOmnibus = false
+
+    if (paymentSig) {
+      const challengeNano = reserveNano < 1_000n ? 1_000n : ((reserveNano + 999n) / 1000n) * 1000n
+      const challenge = payments.buildX402Challenge({
+        pathAndQuery: `/s/@${handle}/${matched.skill}`,
+        name: `creator_${handle}_${matched.skill}`,
+        method: 'POST',
+        requiredNano: challengeNano,
+        inputSchema: matched.inputSchema,
+      })
+      const credit = await payments.verifyAndCreditX402({
+        paymentHeader: String(paymentSig),
+        challengePayload: challenge.body,
+        targetAgentId: agent ? agent.id : null,
+      })
+      if (!credit.ok) return okResult({ ok: false, status: 402, error: credit.error })
+      buyerId = credit.agentId
+      isKeylessOmnibus = credit.isKeylessOmnibus
+      reservationId = ledger.reserve(buyerId, reserveNano, 'call')
+      if (!reservationId) {
+        if (isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(buyerId)
+        return okResult({ ok: false, status: 402, error: 'Credited x402 amount insufficient for call' })
+      }
+    } else if (agent && !agent.banned) {
+      reservationId = ledger.reserve(agent.id, reserveNano, 'call')
+      buyerId = agent.id
+      if (!reservationId) {
+        return okResult({
+          ok: false,
+          status: 402,
+          error: 'Payment required (insufficient balance)',
+          priceUsd: matched.priceUsd,
+          spendableUsd: nanoToUsd(agent.spendableNano),
+          topupUrl: `${origin}/topup?agent=${agent.id}`,
+          endpointUrl: matched.endpointUrl,
+        })
+      }
+    } else {
+      return okResult({
+        ok: false,
+        status: 402,
+        error: 'Payment required — pass Authorization Bearer / apiKey or x402 PAYMENT-SIGNATURE',
+        priceUsd: matched.priceUsd,
+        topupUrl: `${origin}/topup`,
+        endpointUrl: matched.endpointUrl,
+      })
+    }
+
+    try {
+      const out = await router.routeAct({
+        buyerId,
+        reservationId,
+        skill: `@${handle}/${matched.skill}`,
+        input: cleanInput,
+      })
+      return okResult({
+        ok: true,
+        creator: `@${handle}`,
+        mode: out.mode,
+        receiptId: out.settlement.receiptId,
+        receiptUrl: `${origin}/v1/receipts/${out.settlement.receiptId}`,
+        costUsd: nanoToUsd(out.settlement.grossNano, 6),
+        latencyMs: out.latencyMs,
+        output: out.output,
+      })
+    } catch (err) {
+      return okResult({ ok: false, error: err.message })
+    } finally {
+      if (isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(buyerId)
+    }
   }
 
   sendJson(res, 200, {

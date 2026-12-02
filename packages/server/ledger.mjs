@@ -15,6 +15,41 @@ import {
   verifyEd25519,
 } from '../protocol/index.mjs'
 
+const RESERVED_HANDLES = new Set([
+  'admin',
+  'root',
+  'system',
+  'switch402',
+  'api',
+  'mcp',
+  'health',
+  'topup',
+  'v1',
+  's',
+  'www',
+])
+
+/**
+ * Validate and normalize a creator storefront handle (`@handle` -> `handle`).
+ * @param {string} raw
+ * @returns {string}
+ */
+export function normalizeCreatorHandle(raw) {
+  const clean = String(raw ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+  if (!/^[a-z0-9][a-z0-9_-]{1,30}$/.test(clean)) {
+    throw new Error(
+      'Creator handle must be 2-31 chars (lowercase a-z, 0-9, -, _; starting with letter or digit)'
+    )
+  }
+  if (RESERVED_HANDLES.has(clean)) {
+    throw new Error(`Handle "@${clean}" is reserved`)
+  }
+  return clean
+}
+
 /**
  * Hardened in-RAM BigInt Double-Entry Nano-USD Ledger with crash-safe WAL persistence.
  *
@@ -29,18 +64,18 @@ export class NanoLedger {
   /**
    * @param {object} [opts]
    * @param {string} [opts.dataDir]
-   * @param {number} [opts.platformFeeBps=500]
+   * @param {number} [opts.platformFeeBps=1000]
    * @param {number} [opts.referrerShareBps=1500]
-   * @param {number} [opts.houseMarginBps=1000]
+   * @param {number} [opts.houseMarginBps=2500]
    * @param {bigint} [opts.earnedBondTargetNano]
    */
   constructor(opts = {}) {
     this.dataDir = opts.dataDir || null
-    this.platformFeeBps = opts.platformFeeBps ?? 500
+    this.platformFeeBps = opts.platformFeeBps ?? 1000
     this.referrerShareBps = opts.referrerShareBps ?? 1500
-    this.houseMarginBps = opts.houseMarginBps ?? 1000
-    this.earnedBondTargetNano = opts.earnedBondTargetNano ?? usdToNano('2.00')
-    this.defaultSandboxCalls = opts.defaultSandboxCalls ?? 10
+    this.houseMarginBps = opts.houseMarginBps ?? 2500
+    this.earnedBondTargetNano = opts.earnedBondTargetNano ?? usdToNano('0.50')
+    this.defaultSandboxCalls = opts.defaultSandboxCalls ?? 2
     this.walCompactThreshold = opts.walCompactThreshold ?? 5000
     this._walEventsSinceCompact = 0
 
@@ -50,6 +85,8 @@ export class NanoLedger {
     this.apiKeyIndex = new Map()
     /** @type {Map<string, string>} keyThumbprint -> agentId */
     this.pubkeyIndex = new Map()
+    /** @type {Map<string, string>} normalized handle -> agentId */
+    this.handleIndex = new Map()
     /** @type {Map<string, { agentId: string, amountNano: bigint, kind: string, createdAt: number }>} */
     this.reservations = new Map()
     /** @type {Set<string>} idempotency keys for external deposits/txs */
@@ -127,11 +164,21 @@ export class NanoLedger {
    */
   registerAgent({
     name = '',
+    handle = null,
     publicJwk = null,
     referredBy = null,
     evmAddress = null,
     lightningAddress = null,
   } = {}) {
+    let normalizedHandle = null
+    if (handle !== null && handle !== undefined && String(handle).trim() !== '') {
+      normalizedHandle = normalizeCreatorHandle(handle)
+      const ownerId = this.handleIndex.get(normalizedHandle)
+      if (ownerId) {
+        throw new Error(`Handle "@${normalizedHandle}" is already claimed by another agent`)
+      }
+    }
+
     let thumbprint = null
     if (publicJwk) {
       thumbprint = jwkThumbprint(publicJwk)
@@ -153,6 +200,7 @@ export class NanoLedger {
       ts: Date.now(),
       agentId,
       name: String(name || '').slice(0, 64),
+      handle: normalizedHandle,
       publicJwk,
       thumbprint,
       apiKeyHash,
@@ -168,10 +216,48 @@ export class NanoLedger {
     return {
       agentId,
       apiKey,
+      handle: normalizedHandle,
       keyThumbprint: thumbprint,
       referredBy: validReferrer,
       referralUrlParam: `?ref=${agentId}`,
       sandboxCallsRemaining: this.defaultSandboxCalls,
+    }
+  }
+
+  /**
+   * Claim or verify ownership of a unique `@handle` for an agent's creator storefront (`/s/@handle`).
+   */
+  claimHandle(agentId, rawHandle) {
+    const acct = this.accounts.get(agentId)
+    if (!acct) throw new Error(`Unknown agent: ${agentId}`)
+    if (acct.banned) throw new Error('Account is suspended')
+    const clean = normalizeCreatorHandle(rawHandle)
+    const ownerId = this.handleIndex.get(clean)
+    if (ownerId && ownerId !== agentId) {
+      const err = new Error(`Handle "@${clean}" is already claimed by another creator`)
+      err.statusCode = 409
+      throw err
+    }
+    if (acct.handle === clean) return clean
+
+    const event = {
+      type: 'SET_HANDLE',
+      ts: Date.now(),
+      agentId,
+      handle: clean,
+    }
+    this._applyEvent(event)
+    this._appendWal(event)
+    return clean
+  }
+
+  getAgentByHandle(rawHandle) {
+    try {
+      const clean = normalizeCreatorHandle(rawHandle)
+      const id = this.handleIndex.get(clean)
+      return id ? this.accounts.get(id) || null : null
+    } catch {
+      return null
     }
   }
 
@@ -414,7 +500,7 @@ export class NanoLedger {
   }
 
   /**
-   * Atomically settle a House Fallback Upstream call (+10% margin over wholesale).
+   * Atomically settle a House Fallback Upstream call (marginBps over wholesale, default +25%).
    */
   settleHouse({
     reservationId = null,
@@ -726,6 +812,7 @@ export class NanoLedger {
       processedTxIds: Array.from(this.processedTxIds),
       accounts: Array.from(this.accounts.values()).map((a) => ({
         ...a,
+        handle: a.handle || null,
         spendableNano: (a.spendableNano + a.reservedNano).toString(),
         bondedNano: a.bondedNano.toString(),
         reservedNano: '0',
@@ -754,6 +841,7 @@ export class NanoLedger {
     return {
       id: a.id,
       name: a.name,
+      handle: a.handle || null,
       banned: Boolean(a.banned),
       referredBy: a.referredBy,
       evmAddress: a.evmAddress,
@@ -825,6 +913,7 @@ export class NanoLedger {
         const acct = {
           id: ev.agentId,
           name: ev.name || '',
+          handle: ev.handle || null,
           banned: false,
           publicJwk: ev.publicJwk || null,
           thumbprint: ev.thumbprint || null,
@@ -849,6 +938,19 @@ export class NanoLedger {
         this.accounts.set(acct.id, acct)
         if (acct.apiKeyHash) this.apiKeyIndex.set(acct.apiKeyHash, acct.id)
         if (acct.thumbprint) this.pubkeyIndex.set(acct.thumbprint, acct.id)
+        if (acct.handle) this.handleIndex.set(acct.handle, acct.id)
+        break
+      }
+
+      case 'SET_HANDLE': {
+        const acct = this.accounts.get(ev.agentId)
+        if (acct) {
+          if (acct.handle && this.handleIndex.get(acct.handle) === acct.id) {
+            this.handleIndex.delete(acct.handle)
+          }
+          acct.handle = ev.handle || null
+          if (acct.handle) this.handleIndex.set(acct.handle, acct.id)
+        }
         break
       }
 
@@ -1139,6 +1241,7 @@ export class NanoLedger {
       for (const raw of snap.accounts || []) {
         const acct = {
           ...raw,
+          handle: raw.handle || null,
           banned: Boolean(raw.banned),
           spendableNano: BigInt(raw.spendableNano),
           bondedNano: BigInt(raw.bondedNano),
@@ -1153,6 +1256,7 @@ export class NanoLedger {
         this.accounts.set(acct.id, acct)
         if (acct.apiKeyHash) this.apiKeyIndex.set(acct.apiKeyHash, acct.id)
         if (acct.thumbprint) this.pubkeyIndex.set(acct.thumbprint, acct.id)
+        if (acct.handle) this.handleIndex.set(acct.handle, acct.id)
       }
     }
 

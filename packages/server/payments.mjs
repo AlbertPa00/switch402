@@ -47,6 +47,9 @@ export class PaymentEngine {
     this.coinosApiUrl = (opts.coinosApiUrl || 'https://coinos.io/api').replace(/\/+$/, '')
     this.coinosApiToken = opts.coinosApiToken || ''
     this.webhookSecret = opts.webhookSecret || ''
+    this.stripeSecretKey = opts.stripeSecretKey || ''
+    this.stripeWebhookSecret = opts.stripeWebhookSecret || ''
+    this.stripeApiUrl = (opts.stripeApiUrl || 'https://api.stripe.com').replace(/\/+$/, '')
     this.btcUsdRate = opts.btcUsdRate || 95_000
     this._btcRateFetchedAt = 0
     this.enableLiveBtcRate = opts.enableLiveBtcRate ?? Boolean(opts.coinosApiToken)
@@ -563,6 +566,208 @@ export class PaymentEngine {
       duplicate: dep.duplicate,
       agentId: inv.agentId,
       creditedUsd: nanoToUsd(inv.creditNano, 4),
+    }
+  }
+
+  isStripeConfigured() {
+    return Boolean(this.stripeSecretKey)
+  }
+
+  /**
+   * Create a Stripe Checkout Session for card/Apple Pay/Google Pay prepaid balance top-up ($5 - $500).
+   */
+  async createStripeCheckoutSession({ agentId, amountUsd, successUrl = null, cancelUrl = null }) {
+    const acct = this.ledger.getAgent(agentId)
+    if (!acct) {
+      const err = new Error(`Unknown agent: ${agentId}`)
+      err.statusCode = 404
+      throw err
+    }
+    if (acct.banned) {
+      const err = new Error('Agent account is suspended')
+      err.statusCode = 403
+      throw err
+    }
+
+    const usdNum = Number(amountUsd)
+    if (!Number.isFinite(usdNum) || usdNum < 5 || usdNum > 500) {
+      const err = new Error('Stripe card top-up amountUsd must be between 5 and 500 USD')
+      err.statusCode = 400
+      throw err
+    }
+
+    if (!this.stripeSecretKey) {
+      const err = new Error(
+        'Stripe card top-up is not configured on this server yet (awaiting STRIPE_SECRET_KEY). Use Base USDC (x402) or Bitcoin Lightning, or share your top-up URL.'
+      )
+      err.statusCode = 503
+      throw err
+    }
+
+    const unitAmountCents = Math.round(usdNum * 100)
+    const cleanAmountStr = (unitAmountCents / 100).toFixed(2)
+    const creditNano = BigInt(unitAmountCents) * 10_000_000n
+
+    const resolveSafeRedirect = (candidate, fallback) => {
+      if (!candidate) return fallback
+      try {
+        const parsed = new URL(String(candidate))
+        if (parsed.origin === new URL(this.publicOrigin).origin) return parsed.href
+      } catch {
+        // fallback
+      }
+      return fallback
+    }
+
+    const defaultSuccess = `${this.publicOrigin}/topup?agent=${encodeURIComponent(agentId)}&status=success&session_id={CHECKOUT_SESSION_ID}`
+    const defaultCancel = `${this.publicOrigin}/topup?agent=${encodeURIComponent(agentId)}&status=cancelled`
+
+    const form = new URLSearchParams({
+      mode: 'payment',
+      client_reference_id: agentId,
+      'metadata[agentId]': agentId,
+      'metadata[creditNano]': creditNano.toString(),
+      'line_items[0][price_data][currency]': 'usd',
+      'line_items[0][price_data][unit_amount]': String(unitAmountCents),
+      'line_items[0][price_data][product_data][name]': `Switch402 Prepaid API Credits ($${cleanAmountStr})`,
+      'line_items[0][quantity]': '1',
+      success_url: resolveSafeRedirect(successUrl, defaultSuccess),
+      cancel_url: resolveSafeRedirect(cancelUrl, defaultCancel),
+    })
+
+    const resp = await fetch(`${this.stripeApiUrl}/v1/checkout/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.stripeSecretKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(12_000),
+    })
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '')
+      const err = new Error(`Stripe Checkout error (HTTP ${resp.status}): ${errText.slice(0, 180)}`)
+      err.statusCode = 502
+      throw err
+    }
+    const data = await resp.json()
+    if (!data?.id || !data?.url) {
+      const err = new Error('Stripe Checkout response missing session id or url')
+      err.statusCode = 502
+      throw err
+    }
+
+    return {
+      ok: true,
+      sessionId: data.id,
+      checkoutUrl: data.url,
+      agentId,
+      amountUsd: cleanAmountStr,
+    }
+  }
+
+  /**
+   * Verify `Stripe-Signature` HMAC-SHA256 webhook and credit paid Checkout Sessions idempotently.
+   */
+  handleStripeWebhook({ rawBody, signatureHeader }) {
+    if (!this.stripeWebhookSecret) {
+      const err = new Error('Stripe webhook secret is not configured on server')
+      err.statusCode = 503
+      throw err
+    }
+
+    const parts = String(signatureHeader || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    let timestamp = ''
+    const v1Sigs = []
+    for (const part of parts) {
+      const eq = part.indexOf('=')
+      if (eq === -1) continue
+      const k = part.slice(0, eq).trim()
+      const v = part.slice(eq + 1).trim()
+      if (k === 't' && !timestamp) timestamp = v
+      else if (k === 'v1' && v) v1Sigs.push(v)
+    }
+
+    if (!timestamp || v1Sigs.length === 0) {
+      const err = new Error('Missing Stripe-Signature timestamp or v1 signature')
+      err.statusCode = 401
+      throw err
+    }
+
+    const tsNum = Number(timestamp)
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300) {
+      const err = new Error('Stripe webhook timestamp outside 300s tolerance window')
+      err.statusCode = 401
+      throw err
+    }
+
+    const rawStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '')
+    const signedPayload = `${timestamp}.${rawStr}`
+    const expectedHmac = createHmac('sha256', this.stripeWebhookSecret)
+      .update(signedPayload, 'utf8')
+      .digest('hex')
+
+    const verified = v1Sigs.some((sig) => safeEqualHex(expectedHmac, sig))
+    if (!verified) {
+      const err = new Error('Invalid Stripe webhook HMAC signature')
+      err.statusCode = 401
+      throw err
+    }
+
+    let event
+    try {
+      event = JSON.parse(rawStr)
+    } catch {
+      const err = new Error('Invalid Stripe webhook JSON payload')
+      err.statusCode = 400
+      throw err
+    }
+
+    if (
+      event.type !== 'checkout.session.completed' &&
+      event.type !== 'checkout.session.async_payment_succeeded'
+    ) {
+      return { ok: true, ignored: true, type: event.type || 'unknown' }
+    }
+
+    const session = event.data?.object || {}
+    if (session.payment_status !== 'paid') {
+      return { ok: true, pending: true, paymentStatus: session.payment_status || 'unpaid' }
+    }
+
+    const agentId = String(session.metadata?.agentId || session.client_reference_id || '').trim()
+    const amountCents = Number(session.amount_total)
+    const currency = String(session.currency || 'usd').toLowerCase()
+    if (!agentId || currency !== 'usd' || !Number.isFinite(amountCents) || amountCents <= 0) {
+      const err = new Error('Stripe session missing valid agentId, usd currency, or positive amount_total')
+      err.statusCode = 400
+      throw err
+    }
+    if (!this.ledger.getAgent(agentId)) {
+      const err = new Error(`Unknown agent in Stripe webhook: ${agentId}`)
+      err.statusCode = 404
+      throw err
+    }
+
+    const creditNano = BigInt(Math.round(amountCents)) * 10_000_000n
+    const txId = `stripe:${session.id || event.id || sha256Hex(rawStr)}`
+    const dep = this.ledger.deposit({
+      agentId,
+      amountNano: creditNano,
+      rail: 'stripe_card',
+      txId,
+    })
+
+    return {
+      ok: true,
+      duplicate: dep.duplicate,
+      agentId,
+      creditedUsd: nanoToUsd(creditNano, 2),
+      sessionId: session.id || null,
     }
   }
 

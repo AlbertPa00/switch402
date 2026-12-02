@@ -17,10 +17,13 @@ import {
   verifyEd25519,
 } from '../packages/protocol/index.mjs'
 import { createSwitchServer } from '../packages/server/index.mjs'
-import { SwitchWorker } from '../packages/cli/worker.mjs'
+import { evaluateQuorumConsensus } from '../packages/server/router.mjs'
+import { SwitchWorker, createHttpProxyHandler } from '../packages/cli/worker.mjs'
 import {
   parseDuckDuckGoLiteResults,
   buildTokenReport,
+  buildAlphaScanReport,
+  buildDeepExtractOutput,
   computeTradeSignalFromCandles,
   normalizeMarketSymbol,
   canonicalJsonString,
@@ -31,7 +34,12 @@ const MCP_BIN = path.join(__dirname, '..', 'packages', 'mcp', 'mcp-server.mjs')
 
 test('1. Nano-USD double-entry math, 15% referral share, and $2.00 Earned Quality Bond lock', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-t1-'))
-  const app = createSwitchServer({ dataDir: tmpDir, earnedBondUsd: '2.00' })
+  const app = createSwitchServer({
+    dataDir: tmpDir,
+    platformFeeBps: 500,
+    houseMarginBps: 1000,
+    earnedBondUsd: '2.00',
+  })
   const { url } = await app.listen(0)
 
   try {
@@ -137,6 +145,8 @@ test('2. Real-time SSE token streaming, TTFT auto-failover, and 1% Canary Slashi
   const app = createSwitchServer({
     ttftTimeoutMs: 120,
     canarySampleRate: 0, // trigger canary deterministically in test
+    platformFeeBps: 500,
+    houseMarginBps: 1000,
     earnedBondUsd: '2.00',
   })
   const { url } = await app.listen(0)
@@ -497,7 +507,7 @@ test('4. Meta-MCP stdio server full JSON-RPC handshake & live capability executi
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
     const listRes = await waitForId(2)
-    assert.equal(listRes.result.tools.length, 15)
+    assert.equal(listRes.result.tools.length, 20)
 
     child.stdin.write(
       `${JSON.stringify({
@@ -760,29 +770,27 @@ test('6. Adversarial security regressions: token-inflation cap, SSRF block, unco
   }
 })
 
-test('7. Zero-friction onboarding & hardening: 10 free sandbox calls, fail-closed withdraw, remote /mcp, leaderboard & agent-card', async () => {
+test('7. Zero-friction onboarding & hardening: 2 IP-capped free demo calls, /topup, fail-closed withdraw, remote /mcp & agent-card', async () => {
   const app = createSwitchServer({ heartbeatEnabled: false })
   const { url } = await app.listen(0)
 
   try {
-    // 7A. Freshly registered agent with $0.00 gets 10 free sandbox calls on switch402/instant-test
+    // 7A. Freshly registered agent with $0.00 gets 2 free local demo calls on switch402/instant-test
     const reg = (await postJson(`${url}/v1/agents/register`, { name: 'zero-bal-agent' })).body
-    assert.equal(reg.sandboxCallsRemaining, 10)
+    assert.equal(reg.sandboxCallsRemaining, 2)
 
-    for (let i = 1; i <= 9; i++) {
-      const r = await postJson(
-        `${url}/v1/chat/completions`,
-        { model: 'switch402/instant-test', messages: [{ role: 'user', content: `ping ${i}` }] },
-        { Authorization: `Bearer ${reg.apiKey}` }
-      )
-      assert.equal(r.status, 200)
-      assert.equal(r.headers['x-switch402-mode'], 'sandbox_free')
-      assert.equal(r.headers['x-switch402-cost-usd'], '0.000000')
-      assert.equal(r.headers['x-switch402-sandbox-remaining'], String(10 - i))
-    }
+    const r1 = await postJson(
+      `${url}/v1/chat/completions`,
+      { model: 'switch402/instant-test', messages: [{ role: 'user', content: 'ping 1' }] },
+      { Authorization: `Bearer ${reg.apiKey}` }
+    )
+    assert.equal(r1.status, 200)
+    assert.equal(r1.headers['x-switch402-mode'], 'sandbox_free')
+    assert.equal(r1.headers['x-switch402-cost-usd'], '0.000000')
+    assert.equal(r1.headers['x-switch402-sandbox-remaining'], '1')
 
-    // 10th call via SSE streaming also succeeds free
-    const sse10 = await fetch(`${url}/v1/chat/completions`, {
+    // 2nd call via SSE streaming also succeeds free
+    const sse2 = await fetch(`${url}/v1/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -794,18 +802,24 @@ test('7. Zero-friction onboarding & hardening: 10 free sandbox calls, fail-close
         messages: [{ role: 'user', content: 'final free stream' }],
       }),
     })
-    assert.equal(sse10.status, 200)
-    const sseText = await sse10.text()
+    assert.equal(sse2.status, 200)
+    const sseText = await sse2.text()
     assert.match(sseText, /mode=sandbox_free/)
     assert.match(sseText, /sandbox_remaining=0/)
 
-    // 11th call MUST hit HTTP 402 Payment Required
-    const call11 = await postJson(
+    // 3rd call MUST hit HTTP 402 Payment Required with topupUrl
+    const call3 = await postJson(
       `${url}/v1/chat/completions`,
       { model: 'switch402/instant-test', messages: [{ role: 'user', content: 'over quota' }] },
       { Authorization: `Bearer ${reg.apiKey}` }
     )
-    assert.equal(call11.status, 402)
+    assert.equal(call3.status, 402)
+    assert.ok(String(call3.body.topupUrl || '').includes('/topup?agent='))
+
+    // /topup page renders cleanly
+    const topupRes = await fetch(`${url}/topup?agent=${reg.agentId}`)
+    assert.equal(topupRes.status, 200)
+    assert.match(await topupRes.text(), /Prepaid Credit Top-Up/)
 
     // 7B. Fail-closed withdrawal when no payout rail is configured (must NOT burn funds!)
     app.ledger.deposit({ agentId: reg.agentId, amountNano: usdToNano('5.00'), txId: 'dep-fc-5' })
@@ -838,7 +852,7 @@ test('7. Zero-friction onboarding & hardening: 10 free sandbox calls, fail-close
     const cardRes = await fetch(`${url}/.well-known/agent-card.json`)
     assert.equal(cardRes.status, 200)
     const card = await cardRes.json()
-    assert.equal(card.sandbox.freeCallsOnRegister, 10)
+    assert.equal(card.sandbox.freeCallsOnRegister, 2)
     assert.equal(card.mcpHttpUrl, `${url}/mcp`)
 
     const lbRes = await fetch(`${url}/v1/leaderboard`)
@@ -852,17 +866,19 @@ test('7. Zero-friction onboarding & hardening: 10 free sandbox calls, fail-close
   }
 })
 
-test('8. House skills: web.search + chain.token_report pricing, validation & offline parsers', async () => {
+test('8. House skills: web.search + chain.token_report pricing (+25% margin), validation & offline parsers', async () => {
   const app = createSwitchServer({ heartbeatEnabled: false })
   const { url } = await app.listen(0)
 
   try {
-    // 8A. New skills advertised in the House book at real-margin buyer prices
+    // 8A. Skills advertised in the House book at 25% buyer margin
     const market = await (await fetch(`${url}/v1/market`)).json()
     const search = market.houseFallbackBook.find((x) => x.skill === 'web.search')
     const report = market.houseFallbackBook.find((x) => x.skill === 'chain.token_report')
-    assert.equal(search.houseBuyerUsd, '0.005500')
-    assert.equal(report.houseBuyerUsd, '0.011000')
+    const alpha = market.houseFallbackBook.find((x) => x.skill === 'chain.alpha_scan')
+    assert.equal(search.houseBuyerUsd, '0.008000')
+    assert.equal(report.houseBuyerUsd, '0.015000')
+    assert.equal(alpha.houseBuyerUsd, '0.025000')
     assert.equal(search.inputSchema.required[0], 'q')
     assert.equal(report.inputSchema.required[0], 'address')
 
@@ -1012,7 +1028,7 @@ test('9. Usage & monetization engine: sandbox-on-act, Ed25519 public receipts, C
     })
     const mcpAgent = JSON.parse(mcpReg.body.result.content[0].text)
     assert.ok(mcpAgent.apiKey.startsWith('ag_live_'))
-    assert.equal(mcpAgent.sandboxCallsRemaining, 10)
+    assert.equal(mcpAgent.sandboxCallsRemaining, 2)
 
     const mcpDecide = await postJson(`${url}/mcp`, {
       jsonrpc: '2.0',
@@ -1031,7 +1047,7 @@ test('9. Usage & monetization engine: sandbox-on-act, Ed25519 public receipts, C
     const decideObj = JSON.parse(mcpDecide.body.result.content[0].text)
     assert.equal(decideObj.ok, true)
     assert.ok(decideObj.proofReceiptId.startsWith('rcpt_sbx_'))
-    assert.equal(decideObj.sandboxCallsRemaining, 8) // consumed 2 free starter calls (trade.signal + trade.notarize)
+    assert.equal(decideObj.sandboxCallsRemaining, 0) // consumed 2 local demo calls (trade.signal w/ candles + trade.notarize)
 
     // Public GET /v1/receipts/:id verifies Ed25519 signature both server-side and client-side!
     const rcptJson = await (await fetch(decideObj.proofReceiptUrl, { headers: { Accept: 'application/json' } })).json()
@@ -1229,16 +1245,16 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
     assert.match(dashHtml, /BaseQuant Guild/)
     assert.match(dashHtml, /98% Seller Keep/)
 
-    // 10C. Heartbeat benchmark draws from ag_commons_pool BEFORE treasuryNano
+    // 10C. Heartbeat benchmark draws from ag_commons_pool BEFORE treasuryNano (and only targets high-value capabilities)
     const hbWorker = new SwitchWorker({
       serverUrl: url,
       apiKey: workerAgent.apiKey,
       autoReconnect: false,
-      capabilities: [{ capability: 'act:util.sha256', pricePerCallUsd: '0.001' }],
+      capabilities: [{ capability: 'act:trade.notarize', pricePerCallUsd: '0.001' }],
       handlers: {
-        'act:util.sha256': async (inp) => ({
-          sha256: sha256Hex(String(inp.text || '')),
-          bytes: Buffer.byteLength(String(inp.text || '')),
+        'act:trade.notarize': async (inp) => ({
+          sha256: sha256Hex(JSON.stringify(inp || {})),
+          bytes: 12,
         }),
       },
     })
@@ -1453,6 +1469,515 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
   } finally {
     await app.close()
     await new Promise((r) => proofServer.close(r))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('11. Phase 1 unit economics: 10%/25%/$0.50 defaults, Sybil IP sandbox block, flagship gating & zero treasury drain from Heartbeat', async () => {
+  const app = createSwitchServer({ heartbeatEnabled: false, heartbeatCooldownMs: 0 })
+  const { url } = await app.listen(0)
+
+  try {
+    assert.equal(app.ledger.platformFeeBps, 1000)
+    assert.equal(app.ledger.houseMarginBps, 2500)
+    assert.equal(app.ledger.earnedBondTargetNano, usdToNano('0.50'))
+    assert.equal(app.ledger.defaultSandboxCalls, 2)
+
+    // 11A. Sybil accounts from same IP share the 2-call daily sandbox limit
+    const sybilA = (await postJson(`${url}/v1/agents/register`, { name: 'probe-a' })).body
+    const sybilB = (await postJson(`${url}/v1/agents/register`, { name: 'probe-b' })).body
+    assert.equal(sybilA.sandboxCallsRemaining, 2)
+    assert.equal(sybilB.sandboxCallsRemaining, 2)
+
+    // Flagship external capabilities MUST reject $0 sandbox immediately (never subsidize API costs!)
+    for (const skill of ['web.search', 'chain.alpha_scan', 'market.quote', 'web.deep_extract']) {
+      const blocked = await postJson(
+        `${url}/v1/act/${skill}`,
+        { q: 'test', address: `0x${'1'.repeat(40)}`, symbol: 'BTC-USD' },
+        { Authorization: `Bearer ${sybilA.apiKey}` }
+      )
+      assert.equal(blocked.status, 402, `${skill} must reject free sandbox calls`)
+    }
+
+    // SybilA burns the IP's 2 allowed local demo calls
+    const free1 = await postJson(
+      `${url}/v1/act/util.sha256`,
+      { text: 'demo-1' },
+      { Authorization: `Bearer ${sybilA.apiKey}` }
+    )
+    const free2 = await postJson(
+      `${url}/v1/act/trade.notarize`,
+      { payload: { ok: 1 } },
+      { Authorization: `Bearer ${sybilA.apiKey}` }
+    )
+    assert.equal(free1.status, 200)
+    assert.equal(free2.status, 200)
+    assert.equal(free2.body.sandboxCallsRemaining, 0)
+
+    // SybilB from the SAME IP is blocked with 402 even though its per-account counter says 2!
+    const sybilBlocked = await postJson(
+      `${url}/v1/act/util.sha256`,
+      { text: 'sybil-bypass' },
+      { Authorization: `Bearer ${sybilB.apiKey}` }
+    )
+    assert.equal(sybilBlocked.status, 402)
+
+    // SybilB calling from a different IP gets its 2 local demo calls cleanly
+    const diffIpOk = await postJson(
+      `${url}/v1/act/util.json_validate`,
+      { json: '{"ok":true}' },
+      { Authorization: `Bearer ${sybilB.apiKey}`, 'X-Forwarded-For': '203.0.113.55' }
+    )
+    assert.equal(diffIpOk.status, 200)
+
+    // 11B. Heartbeat never subsidizes util.sha256 and never drains real treasuryNano
+    const buyer = (await postJson(`${url}/v1/agents/register`, { name: 'paid-buyer' })).body
+    app.ledger.deposit({ agentId: buyer.agentId, amountNano: usdToNano('2.00'), txId: 'p1-seed' })
+    const paidNotarize = await postJson(
+      `${url}/v1/act/trade.notarize`,
+      { payload: { t: 1 } },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(paidNotarize.status, 200)
+    assert.equal(paidNotarize.body.costUsd, '0.001000') // $0.0008 + 25% margin = $0.001000
+    assert.ok(app.ledger.treasuryNano > 0n)
+
+    const utilSeller = (await postJson(`${url}/v1/agents/register`, { name: 'util-node' })).body
+    const utilWorker = new SwitchWorker({
+      serverUrl: url,
+      apiKey: utilSeller.apiKey,
+      autoReconnect: false,
+      capabilities: [{ capability: 'act:util.sha256', pricePerCallUsd: '0.0005' }],
+      handlers: { 'act:util.sha256': async (inp) => ({ sha256: sha256Hex(String(inp.text || '')) }) },
+    })
+    await utilWorker.start()
+    app.heartbeat.enabled = true
+    const utilSkip = await app.heartbeat.benchmarkSession(utilWorker.sessionId)
+    assert.equal(utilSkip.skipped, 'low_value_utility_no_subsidy')
+    utilWorker.stop()
+
+    // High-value seller receives 1 welcome bootstrap ping, NEVER a second, and treasuryNano never drops!
+    const hvSeller = (await postJson(`${url}/v1/agents/register`, { name: 'hv-node' })).body
+    const hvWorker = new SwitchWorker({
+      serverUrl: url,
+      apiKey: hvSeller.apiKey,
+      autoReconnect: false,
+      capabilities: [{ capability: 'act:trade.notarize', pricePerCallUsd: '0.001' }],
+      handlers: { 'act:trade.notarize': async () => ({ sha256: sha256Hex('hb'), bytes: 2 }) },
+    })
+    await hvWorker.start()
+    const treasurySnapshot = app.ledger.treasuryNano
+    const hbFirst = await app.heartbeat.benchmarkSession(hvWorker.sessionId)
+    assert.equal(hbFirst.settled, true)
+    assert.ok(app.ledger.treasuryNano > treasurySnapshot, 'Treasury only grows from fee, never drained!')
+
+    const treasuryAfterFirst = app.ledger.treasuryNano
+    const hbSecond = await app.heartbeat.benchmarkSession(hvWorker.sessionId)
+    assert.equal(hbSecond.skipped, 'awaiting_commons_funding')
+    assert.equal(app.ledger.treasuryNano, treasuryAfterFirst)
+    hvWorker.stop()
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
+  }
+})
+
+test('12. Phase 2 monetization: Stripe Checkout + HMAC webhook, Alpha Scan/Deep Extract builders, Image Gen (+25%), and Quorum Oracle 3-node consensus', async () => {
+  const stripeWebhookSecret = 'whsec_test_stripe_hmac_secret'
+  let lastStripeParams = null
+  const mockExternal = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const raw = Buffer.concat(chunks).toString('utf8')
+    res.setHeader('Content-Type', 'application/json')
+
+    if (req.method === 'POST' && req.url === '/v1/checkout/sessions') {
+      lastStripeParams = Object.fromEntries(new URLSearchParams(raw))
+      res.end(
+        JSON.stringify({
+          id: 'cs_test_switch402_01',
+          url: 'https://checkout.stripe.com/pay/cs_test_switch402_01',
+        })
+      )
+      return
+    }
+    if (req.method === 'POST' && req.url === '/openrouter.ai/api/v1/chat/completions') {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed.modalities) && parsed.modalities.includes('image')) {
+        res.end(
+          JSON.stringify({
+            id: 'gen_img_1',
+            created: 1796000000,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  images: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }],
+                },
+              },
+            ],
+            usage: { cost: 0.036, total_tokens: 1200 },
+          })
+        )
+        return
+      }
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_1',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
+          usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, cost: 0.0002 },
+        })
+      )
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'mock route not found' }))
+  })
+  await new Promise((r) => mockExternal.listen(0, '127.0.0.1', r))
+  const mockOrigin = `http://127.0.0.1:${mockExternal.address().port}`
+
+  const app = createSwitchServer({
+    heartbeatEnabled: false,
+    stripeSecretKey: 'sk_test_12345',
+    stripeWebhookSecret,
+    stripeApiUrl: mockOrigin,
+    upstreamUrl: `${mockOrigin}/openrouter.ai/api/v1`,
+    upstreamKey: 'sk-or-test-key',
+  })
+  const { url } = await app.listen(0)
+
+  try {
+    // 12A. Stripe Checkout Session + Replay-Safe Signed Webhook
+    const refAgent = (await postJson(`${url}/v1/agents/register`, { name: 'ref-partner' })).body
+    const cardBuyer = (
+      await postJson(`${url}/v1/agents/register?ref=${refAgent.agentId}`, { name: 'ide-card-buyer' })
+    ).body
+
+    const checkoutRes = await postJson(`${url}/v1/wallet/topup/stripe`, {
+      agentId: cardBuyer.agentId,
+      amountUsd: 20,
+    })
+    assert.equal(checkoutRes.status, 201)
+    assert.equal(checkoutRes.body.checkoutUrl, 'https://checkout.stripe.com/pay/cs_test_switch402_01')
+    assert.equal(lastStripeParams['line_items[0][price_data][unit_amount]'], '2000')
+    assert.equal(lastStripeParams['metadata[agentId]'], cardBuyer.agentId)
+
+    const hookPayload = JSON.stringify({
+      id: 'evt_test_1',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_test_switch402_01',
+          client_reference_id: cardBuyer.agentId,
+          metadata: { agentId: cardBuyer.agentId },
+          currency: 'usd',
+          amount_total: 2000,
+          payment_status: 'paid',
+        },
+      },
+    })
+    const ts = Math.floor(Date.now() / 1000)
+    const validSig = createHmac('sha256', stripeWebhookSecret).update(`${ts}.${hookPayload}`).digest('hex')
+
+    const forgedStripe = await fetch(`${url}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=deadbeef` },
+      body: hookPayload,
+    })
+    assert.equal(forgedStripe.status, 401)
+
+    const validStripe = await fetch(`${url}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
+      body: hookPayload,
+    })
+    assert.equal(validStripe.status, 200)
+    const stripeJson = await validStripe.json()
+    assert.equal(stripeJson.creditedUsd, '20.00')
+    assert.equal(app.ledger.serializeAccount(cardBuyer.agentId).spendableUsd, '20.000000')
+
+    // Replay webhook MUST be idempotent (no double-credit!)
+    const replayStripe = await fetch(`${url}/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
+      body: hookPayload,
+    })
+    const replayJson = await replayStripe.json()
+    assert.equal(replayJson.duplicate, true)
+    assert.equal(app.ledger.serializeAccount(cardBuyer.agentId).spendableUsd, '20.000000')
+
+    // 12B. Image generation via /v1/images/generations (+25% margin over OpenRouter $0.036 -> $0.045)
+    const imgRes = await postJson(
+      `${url}/v1/images/generations`,
+      { prompt: 'Neon payment hub' },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.equal(imgRes.status, 200)
+    assert.equal(imgRes.body.data[0].b64_json, 'iVBORw0KGgo=')
+    assert.equal(imgRes.body.switch402.costUsd, '0.045000')
+
+    // 12C. Pure Offline Builders: Alpha Scan (Base & Solana) + Deep Extract
+    const solBad = buildAlphaScanReport({
+      chain: 'solana',
+      chainId: 'solana',
+      address: 'So11111111111111111111111111111111111111112',
+      token: { isContract: true, symbol: 'SCAM' },
+      market: { listed: true, liquidityUsd: 5000, volume24hUsd: 200, txns24h: { buys: 2, sells: 1 } },
+      security: { scanned: true, isMintable: true, isFreezable: true },
+    })
+    assert.equal(solBad.alphaVerdict, 'AVOID')
+    assert.ok(solBad.redFlags.some((f) => f.code === 'freeze_authority'))
+
+    const baseGood = buildAlphaScanReport({
+      chain: 'base',
+      chainId: 8453,
+      address: `0x${'d'.repeat(40)}`,
+      token: { isContract: true, symbol: 'ALPHA' },
+      market: {
+        listed: true,
+        liquidityUsd: 400_000,
+        volume24hUsd: 800_000,
+        txns24h: { buys: 200, sells: 100 },
+        oldestPairAgeDays: 14,
+      },
+      security: { scanned: true, isHoneypot: false, isOpenSource: true, top10HolderPct: 0.15, ownerAddress: null },
+    })
+    assert.equal(baseGood.alphaVerdict, 'HIGH_CONVICTION')
+
+    const ext = buildDeepExtractOutput(
+      'x402',
+      [{ url: 'https://a.com', title: 'A' }],
+      [{ ok: true, url: 'https://a.com', title: 'Doc A', markdown: '# Hello', status: 200, length: 7 }]
+    )
+    assert.equal(ext.pagesExtracted, 1)
+    assert.match(ext.combinedMarkdown, /## \[1\] Doc A/)
+
+    // 12D. Quorum Consensus Oracle across 3 independent P2P witnesses + split settlement + SSRF guard
+    const ssrfQuorum = await postJson(
+      `${url}/v1/act/oracle.quorum_verify`,
+      { url: 'http://127.0.0.1:4020/health' },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.equal(ssrfQuorum.status, 502)
+
+    const w1 = (await postJson(`${url}/v1/agents/register`, { name: 'witness-1' })).body
+    const w2 = (await postJson(`${url}/v1/agents/register`, { name: 'witness-2' })).body
+    const w3 = (await postJson(`${url}/v1/agents/register`, { name: 'witness-3' })).body
+
+    const makeWitnessWorker = (apiKey, sha) =>
+      new SwitchWorker({
+        serverUrl: url,
+        apiKey,
+        autoReconnect: false,
+        capabilities: [{ capability: 'act:web.verify_url', pricePerCallUsd: '0.002' }],
+        handlers: {
+          'act:web.verify_url': async (inp) => ({
+            url: inp.url,
+            status: 200,
+            bytes: 1256,
+            sha256: sha,
+            fetchedUtc: new Date().toISOString(),
+          }),
+        },
+      })
+
+    const worker1 = makeWitnessWorker(w1.apiKey, 'aaa111')
+    const worker2 = makeWitnessWorker(w2.apiKey, 'aaa111')
+    const worker3 = makeWitnessWorker(w3.apiKey, 'rogue_mismatch')
+    await Promise.all([worker1.start(), worker2.start(), worker3.start()])
+
+    const quorumRes = await postJson(
+      `${url}/v1/act/oracle.quorum_verify`,
+      { url: 'https://example.com', quorumSize: 3 },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.equal(quorumRes.status, 200)
+    assert.equal(quorumRes.body.mode, 'p2p_quorum')
+    assert.equal(quorumRes.body.output.consensusReached, true)
+    assert.equal(quorumRes.body.output.agreementCount, 2)
+    assert.equal(quorumRes.body.output.totalWitnesses, 3)
+    assert.equal(quorumRes.body.output.consensus.sha256, 'aaa111')
+    assert.equal(quorumRes.body.output.discrepancies.length, 1)
+
+    const qReceipt = await (await fetch(quorumRes.body.receiptUrl)).json()
+    assert.equal(qReceipt.verified, true)
+    assert.equal(qReceipt.attestation.consensusReached, true)
+
+    // Symbol majority consensus tolerates 1 outlier when 2/3 agree within 150 bps
+    const symConsensus = evaluateQuorumConsensus('symbol', [
+      { witnessId: 'a', result: { symbol: 'BTC-USD', midUsd: 100.0 } },
+      { witnessId: 'b', result: { symbol: 'BTC-USD', midUsd: 100.1 } },
+      { witnessId: 'c', result: { symbol: 'BTC-USD', midUsd: 250.0 } },
+    ])
+    assert.equal(symConsensus.consensusReached, true)
+    assert.equal(symConsensus.agreementCount, 2)
+    assert.equal(symConsensus.discrepancies.length, 1)
+
+    worker1.stop()
+    worker2.stop()
+    worker3.stop()
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
+    await new Promise((r) => mockExternal.close(r))
+  }
+})
+
+test('13. Phase 3 Creator Paywall (/s/@handle/:skill), --proxy localhost tunnel, hosted /s/@handle/mcp & handle WAL persistence', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-creator-'))
+  const localApp = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const inp = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ score: 99, queryEcho: inp.q || null, processedBy: 'local-fastapi' }))
+  })
+  await new Promise((r) => localApp.listen(0, '127.0.0.1', r))
+  const localTargetUrl = `http://127.0.0.1:${localApp.address().port}/analyze`
+
+  let app = createSwitchServer({
+    dataDir: tmpDir,
+    heartbeatEnabled: false,
+    customX402Verifier: async (sig, reqObj) =>
+      sig.startsWith('creator_x402_') ? { isValid: true, txHash: `0x_${sig}`, amount: reqObj.amount } : { isValid: false },
+  })
+  let { url } = await app.listen(0)
+
+  try {
+    const alice = (await postJson(`${url}/v1/agents/register`, { name: 'alice-dev', handle: 'alice' })).body
+    assert.equal(alice.handle, 'alice')
+    const bob = (await postJson(`${url}/v1/agents/register`, { name: 'bob-hijacker' })).body
+
+    // Hijack attempt on claimed @alice via HTTP and WS MUST fail with 409 / close 4003!
+    const hijackHttp = await postJson(
+      `${url}/v1/agents/me/handle`,
+      { handle: 'alice' },
+      { Authorization: `Bearer ${bob.apiKey}` }
+    )
+    assert.equal(hijackHttp.status, 409)
+
+    const hijackWorker = new SwitchWorker({
+      serverUrl: url,
+      apiKey: bob.apiKey,
+      autoReconnect: false,
+      capabilities: [{ capability: 'act:@alice/analyzer', pricePerCallUsd: '0.01' }],
+      handlers: { 'act:@alice/analyzer': async () => ({ hijacked: true }) },
+    })
+    await assert.rejects(() => hijackWorker.start(), /claimed|banned/i)
+
+    // Alice connects Creator Paywall worker tunneling via createHttpProxyHandler (--proxy mode)
+    const creatorWorker = new SwitchWorker({
+      serverUrl: url,
+      apiKey: alice.apiKey,
+      handle: 'alice',
+      autoReconnect: false,
+      capabilities: [
+        {
+          capability: 'act:@alice/analyzer',
+          pricePerCallUsd: '0.02',
+          description: 'Custom semantic scoring API',
+          inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+        },
+      ],
+      handlers: {
+        'act:@alice/analyzer': createHttpProxyHandler(localTargetUrl, {
+          headers: { 'X-Internal-Secret': 'dev-local' },
+        }),
+      },
+    })
+    const welcome = await creatorWorker.start()
+    assert.equal(welcome.handle, 'alice')
+
+    // Discovery: /v1/creators + /s/@alice HTML & JSON
+    const creatorsJson = await (await fetch(`${url}/v1/creators`)).json()
+    assert.equal(creatorsJson.creators.length, 1)
+    assert.equal(creatorsJson.creators[0].handle, 'alice')
+    assert.equal(creatorsJson.creators[0].mcpUrl, `${url}/s/@alice/mcp`)
+
+    const sfHtmlRes = await fetch(`${url}/s/@alice`, { headers: { Accept: 'text/html' } })
+    assert.equal(sfHtmlRes.status, 200)
+    assert.match(await sfHtmlRes.text(), /Hosted Remote MCP Server/)
+
+    // Unfunded buyer CANNOT use free sandbox calls on Creator Paywall endpoints!
+    const freeAttempt = await postJson(
+      `${url}/s/@alice/analyzer`,
+      { q: 'test' },
+      { Authorization: `Bearer ${bob.apiKey}` }
+    )
+    assert.equal(freeAttempt.status, 402)
+    assert.ok(String(freeAttempt.body.topupUrl || '').includes('/topup'))
+
+    // Funded Bearer buyer calls /s/@alice/analyzer -> 90% ($0.018) to Alice, 10% ($0.002) to Treasury!
+    app.ledger.deposit({ agentId: bob.agentId, amountNano: usdToNano('1.00'), txId: 'bob-creator-1' })
+    const callRes = await postJson(
+      `${url}/s/@alice/analyzer`,
+      { q: 'alpha' },
+      { Authorization: `Bearer ${bob.apiKey}` }
+    )
+    assert.equal(callRes.status, 200)
+    assert.equal(callRes.headers['x-switch402-creator'], '@alice')
+    assert.deepEqual(callRes.body.output, { score: 99, queryEcho: 'alpha', processedBy: 'local-fastapi' })
+    assert.equal(callRes.body.costUsd, '0.020000')
+    assert.equal(app.ledger.serializeAccount(alice.agentId).stats.earnedUsd, '0.018000')
+
+    // Keyless x402 call to /s/@alice/analyzer works seamlessly too
+    const x402Creator = await postJson(
+      `${url}/s/@alice/analyzer`,
+      { q: 'keyless' },
+      { 'PAYMENT-SIGNATURE': 'creator_x402_01' }
+    )
+    assert.equal(x402Creator.status, 200)
+    assert.equal(x402Creator.body.output.queryEcho, 'keyless')
+
+    // Hosted Remote Creator MCP: POST /s/@alice/mcp
+    const cMcpList = await postJson(`${url}/s/@alice/mcp`, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    })
+    assert.ok(cMcpList.body.result.tools.some((t) => t.name === 'analyzer'))
+
+    const cMcpCall = await postJson(`${url}/s/@alice/mcp`, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'analyzer', arguments: { q: 'from-mcp', apiKey: bob.apiKey } },
+    })
+    const mcpOut = JSON.parse(cMcpCall.body.result.content[0].text)
+    assert.equal(mcpOut.ok, true)
+    assert.equal(mcpOut.output.queryEcho, 'from-mcp')
+
+    // Disconnecting Creator Worker causes 503 BEFORE any x402 settle!
+    creatorWorker.stop()
+    await new Promise((r) => setTimeout(r, 40))
+    const offlineGuard = await postJson(
+      `${url}/s/@alice/analyzer`,
+      { q: 'offline' },
+      { 'PAYMENT-SIGNATURE': 'creator_x402_never_settled' }
+    )
+    assert.equal(offlineGuard.status, 503)
+
+    // Restart server from WAL -> @alice handle ownership persists!
+    await app.close()
+    app = createSwitchServer({ dataDir: tmpDir, heartbeatEnabled: false })
+    ;({ url } = await app.listen(0))
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+    const hijackAfterRestart = await postJson(
+      `${url}/v1/agents/me/handle`,
+      { handle: 'alice' },
+      { Authorization: `Bearer ${bob.apiKey}` }
+    )
+    assert.equal(hijackAfterRestart.status, 409)
+  } finally {
+    await app.close()
+    await new Promise((r) => localApp.close(r))
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

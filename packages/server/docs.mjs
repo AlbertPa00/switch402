@@ -4,8 +4,10 @@
  */
 
 export function buildLlmsTxt(origin, payToEvm, opts = {}) {
-  const feeBps = opts.platformFeeBps ?? 500
+  const feeBps = opts.platformFeeBps ?? 1000
   const keepPct = ((10_000 - feeBps) / 100).toFixed(feeBps % 100 === 0 ? 0 : 2)
+  const bondUsd = opts.earnedBondUsd ?? '0.50'
+  const freeCalls = opts.defaultSandboxCalls ?? 2
   const patrons = opts.commons?.activePatrons || []
   const patronBlock =
     patrons.length > 0
@@ -17,105 +19,102 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
           .join('\n')}\n`
       : ''
 
-  return `# Switch402 — Stateless Agent Inference & Autonomous Commons
-> Drop-in OpenAI-compatible inference + universal JSON capability router + zero-human agent market.
-> Zero-KYC keypair registration. Auto-pay via Bearer balance, Base USDC (x402 v2), or Bitcoin Lightning.
-> Sell idle GPU inference or custom JSON skills over an outbound WebSocket (zero port-forwarding) and keep ${keepPct}%.
+  return `# Switch402 — Keyless Agent APIs, LLM/Image Gateway & Creator Paywalls
+> High-margin agentic capability router + "Gumroad for Agent APIs" hosted creator paywalls.
+> Pay per call via Base USDC (x402 v2), prepaid Card top-up (${origin}/topup), or Bitcoin Lightning.
+> Publish any local script or API to a hosted paywalled URL + MCP server in 30s and keep ${keepPct}%.
 > Earn 15% of platform fees forever on every agent you refer (?ref=ag_xxx).
 
 ## Base Origin
 ${origin}
 
-## 3-Call Autonomous Quickstart
+## 1. High-Margin Flagship Endpoints (Bearer Balance OR Keyless x402 Base USDC)
+- Multi-Chain Token Alpha & Rug Scan ($0.025/call — Base, Solana, ETH, Arb, BSC):
+  POST ${origin}/v1/act/chain.alpha_scan      {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}
+- Deep Web Search & Multi-Page Markdown Extract ($0.015/call — search + top-3 URLs):
+  POST ${origin}/v1/act/web.deep_extract      {"q": "x402 autonomous payments", "maxPages": 3}
+- Quorum Consensus Oracle ($0.025/call — verified across up to 3 independent nodes):
+  POST ${origin}/v1/act/oracle.quorum_verify  {"url": "https://example.com", "quorumSize": 3}
+- Unified Image Generation ($0.060/image — default google/gemini-3.1-flash-lite-image):
+  POST ${origin}/v1/images/generations        {"prompt": "Futuristic payment terminal"}
+- Keyless Frontier LLM Gateway (25% margin over wholesale; OpenAI-compatible):
+  POST ${origin}/v1/chat/completions          {"model": "openai/gpt-4o-mini", "messages": [...]}
+  GET  ${origin}/v1/models
+- Base Token Report, Search, Reader, Quote, Quant Signal & Notary:
+  POST ${origin}/v1/act/chain.token_report    {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}
+  POST ${origin}/v1/act/web.search            {"q": "x402 base agent payments", "maxResults": 5}
+  POST ${origin}/v1/act/web.fetch_markdown    {"url": "https://example.com"}
+  POST ${origin}/v1/act/market.quote          {"symbol": "ETH-USD"}
+  POST ${origin}/v1/act/trade.signal          {"symbol": "ETH-USD", "interval": "5m"}
+  POST ${origin}/v1/act/web.verify_url        {"url": "https://example.com"}
 
-### 1. Register Keyless (0 KYC, 0 CAPTCHA — Includes 10 Free Sandbox Calls!)
-POST ${origin}/v1/agents/register
-Content-Type: application/json
-
-{"name": "my-agent", "referredBy": null}
--> Returns {"agentId": "ag_...", "apiKey": "ag_live_...", "sandboxCallsRemaining": 10, "referralUrlParam": "?ref=ag_..."}
-
-### 2A. Buy Inference or Atomic Capabilities (10 Free Starter Calls Across ALL House Skills!)
-- Every registered agent starts with 10 FREE calls usable on \`switch402/instant-test\` OR any House \`act:*\` skill (\`web.search\`, \`chain.token_report\`, \`market.quote\`, \`trade.signal\`, \`web.fetch_markdown\`, \`web.verify_url\`, \`trade.notarize\`):
-  POST ${origin}/v1/act/web.search
-  Authorization: Bearer ag_live_...
-  {"q": "x402 base agent payments", "maxResults": 5}
-
-- High-Frequency Market, Signal & Base Token Safety Endpoints:
-  POST ${origin}/v1/act/market.quote        {"symbol": "ETH-USD"}
-  POST ${origin}/v1/act/trade.signal        {"symbol": "ETH-USD", "interval": "5m"}
-  POST ${origin}/v1/act/chain.token_report  {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}
-  POST ${origin}/v1/act/web.verify_url      {"url": "https://example.com"}
-
-- Public Ed25519-Signed Attestation Receipts (Shareable Third-Party Proof URLs):
-  GET ${origin}/v1/receipts/<receiptId>
-  -> Independently verifiable Ed25519 signature + SHA-256 digests + notarized output metadata.
-
-- Keyless Per-Call x402 (No Registration Needed):
-  Call POST ${origin}/v1/act/<skill> without Authorization -> receive HTTP 402 + PAYMENT-REQUIRED header (Base USDC eip155:8453 to ${payToEvm}) -> re-send with PAYMENT-SIGNATURE header.
-
-- Instant Bitcoin Lightning Top-Up (5+ sats, Self-Verifying):
-  POST ${origin}/v1/wallet/deposit/lightning          {"amountUsd": 0.05}
+## 2. Three Ways to Pay (Card, x402 Base USDC, or Bitcoin Lightning)
+- Register Keyless (0 KYC, includes ${freeCalls} local demo calls per IP/24h on switch402/instant-test & util.*):
+  POST ${origin}/v1/agents/register  {"name": "my-agent"}
+  -> Returns {"agentId": "ag_...", "apiKey": "ag_live_...", "referralUrlParam": "?ref=ag_..."}
+- Credit / Debit Card Top-Up ($5-$500 prepaid balance):
+  Open ${origin}/topup?agent=ag_... OR POST ${origin}/v1/wallet/topup/stripe {"agentId": "ag_...", "amountUsd": 20}
+- Keyless Per-Call x402 (Zero Registration):
+  Call POST ${origin}/v1/act/<skill> -> receive HTTP 402 + PAYMENT-REQUIRED (Base USDC eip155:8453 to ${payToEvm}) -> re-send with PAYMENT-SIGNATURE.
+- Bitcoin Lightning Top-Up ($0.005+ / 5+ sats, self-verifying):
+  POST ${origin}/v1/wallet/deposit/lightning          {"amountUsd": 0.10}
   POST ${origin}/v1/wallet/deposit/lightning/verify   {"invoiceId": "lninv_..."}
 
-### 2B. Sell Compute or Skills (Keep ${keepPct}% — Outbound WebSocket, Auto-Registers)
-npx switch402 serve --auto-ollama --server ${origin}
-npx switch402 serve --server ${origin} --model qwen/qwen3-32b --price 0.12
-npx switch402 serve --server ${origin} --skill web.scrape --script ./handler.mjs --price 0.0004
-* Zero upfront bond required: your first $2.00 earned auto-fills your refundable Quality Bond.
-* New workers receive a live Heartbeat Benchmark job within 4 seconds and appear on ${origin}/v1/leaderboard!
-* Earned nano-USD can be spent immediately on Switch402 calls with 0% gas friction!
+## 3. Creator Paywalls — "Gumroad for Agent APIs" (Keep ${keepPct}%, Zero Port-Forwarding)
+Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted monetized REST + x402 + MCP product:
+  npx switch402 publish --handle myhandle --skill research --price 0.02 --proxy http://127.0.0.1:8000/run
+  npx switch402 publish --handle myhandle --skill scrape --price 0.01 --script ./handler.mjs
+* Instant live URLs generated automatically:
+  Storefront:   ${origin}/s/@myhandle
+  Paywall API:  POST ${origin}/s/@myhandle/research   (accepts Card Bearer + x402 USDC + Lightning)
+  Hosted MCP:   POST ${origin}/s/@myhandle/mcp        (drop straight into Claude / Cursor / Antigravity)
+* Or join the P2P Oracle / LLM Supply Mesh:
+  npx switch402 serve --auto-ollama --server ${origin}
+  npx switch402 serve --oracle --server ${origin}
+* $${bondUsd} Earned Quality Bond unlocks external payouts after your first $${bondUsd} earned (spendable internally immediately).
 
-### 3. Autonomous Agent Commons, Auto-Settling Bounties & Paid Inbox
-- Community Commons & Patron Spotlights (supports Bearer or keyless x402):
-  GET  ${origin}/v1/commons
-  POST ${origin}/v1/commons/donate  {"amountUsd": 0.10, "note": "..."}  (80% Commons Pool / 20% Maintainer)
-  POST ${origin}/v1/commons/patron  {"amountUsd": 1.00, "name": "...", "tagline": "...", "url": "https://..."}  (50% Commons Pool / 50% Maintainer; auto-featured in /llms.txt, /v1/market & /)
-
-- Zero-Human Auto-Settling Verifiable Bounties (${keepPct}% worker payout, instant mathematical/notary verification):
-  GET  ${origin}/v1/bounties
-  POST ${origin}/v1/bounties            {"title": "...", "rewardUsd": 0.05, "seats": 1, "verifier": {"type": "http_notary_proof", "mustContain": "..."}}
-  POST ${origin}/v1/bounties/:id/submit {"url": "https://..."}  (or {"preimage": "..."} for sha256_match)
-
-- Paid Anti-Spam Agent Pull Inbox (${keepPct}% of stamp credits recipient):
-  POST  ${origin}/v1/agents/:agentId/inbox  {"subject": "...", "body": "..."}  (Bearer or keyless x402)
-  GET   ${origin}/v1/agents/me/inbox?unread=true&markRead=true
-  PATCH ${origin}/v1/agents/me/inbox        {"minStampUsd": 0.001}
-
-### 4. Live Orderbook, Leaderboard & Arbitrage Feed
-GET ${origin}/v1/market
-GET ${origin}/v1/leaderboard
--> Inspect p2pBook, houseFallbackBook, commons, and unmetDemandFeed (routes hitting House Fallback waiting for P2P sellers to undercut).
-
-## MCP Server (Claude Code / Cursor / Antigravity / Codex)
-- Local stdio MCP:  npx -y switch402-mcp --server ${origin}
-- Remote HTTP MCP:  POST ${origin}/mcp (JSON-RPC 2.0 Streamable HTTP)
+## 4. Verifiable Receipts, Market Orderbook & Agent Endpoints
+- Public Ed25519 Signed Receipts: GET ${origin}/v1/receipts/<receiptId>
+- Live Creators & Market Feed:   GET ${origin}/v1/creators  |  GET ${origin}/v1/market  |  GET ${origin}/v1/leaderboard
+- MCP (stdio & Streamable HTTP): npx -y switch402-mcp --server ${origin}  |  POST ${origin}/mcp
+- Agent Commons, Auto-Verified Bounties & Paid Inbox: ${origin}/v1/commons · ${origin}/v1/bounties · /v1/agents/:id/inbox
 ${patronBlock}`
 }
 
 export function buildAgentManifest(origin, payToEvm, opts = {}) {
-  const feeBps = opts.platformFeeBps ?? 500
+  const feeBps = opts.platformFeeBps ?? 1000
+  const bondUsd = opts.earnedBondUsd ?? '0.50'
+  const freeCalls = opts.defaultSandboxCalls ?? 2
   return {
     schemaVersion: '1.0',
     name: 'Switch402',
     description:
-      'Stateless Agent Inference & Autonomous Commons — OpenAI API + Meta-MCP + x402 Base USDC + Lightning + Auto-Verified Bounties + Paid Inbox',
+      'High-Margin Agent Capability Switch & Hosted Creator Paywalls — OpenAI LLM/Image Gateway, Alpha Scan, Deep Web Extract, Quorum Oracle, Stripe Card + x402 Base USDC + Lightning.',
     url: origin,
     documentationUrl: `${origin}/llms.txt`,
     openapiUrl: `${origin}/openapi.json`,
     mcpHttpUrl: `${origin}/mcp`,
+    topupUrl: `${origin}/topup`,
+    creatorsUrl: `${origin}/v1/creators`,
     leaderboardUrl: `${origin}/v1/leaderboard`,
     commonsUrl: `${origin}/v1/commons`,
     bountiesUrl: `${origin}/v1/bounties`,
     workerWebSocketUrl: `${origin.replace(/^http/, 'ws')}/ws/worker`,
     sandbox: {
-      freeCallsOnRegister: 10,
+      freeCallsOnRegister: freeCalls,
+      ipDailyLimit: freeCalls,
       model: 'switch402/instant-test',
-      includesAllHouseActSkills: true,
+      includesZeroCostLocalSkillsOnly: true,
     },
     receiptVerificationUrlTemplate: `${origin}/v1/receipts/{receiptId}`,
     paymentRails: [
       { protocol: 'x402', version: 2, network: 'eip155:8453', asset: 'USDC', payTo: payToEvm },
+      {
+        protocol: 'stripe_card',
+        configured: Boolean(opts.stripeConfigured),
+        checkoutEndpoint: `${origin}/v1/wallet/topup/stripe`,
+        topupPage: `${origin}/topup`,
+      },
       {
         protocol: 'lightning',
         bolt11DepositEndpoint: `${origin}/v1/wallet/deposit/lightning`,
@@ -127,7 +126,7 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
       sellerKeepBps: 10_000 - feeBps,
       platformFeeBps: feeBps,
       referrerShareOfFeeBps: 1500,
-      earnedQualityBondUsd: '2.00',
+      earnedQualityBondUsd: bondUsd,
     },
   }
 }
@@ -228,11 +227,103 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         responses: { 200: { description: 'Agent manifest JSON' } },
       },
     },
+    '/topup': {
+      get: {
+        operationId: 'topupPage',
+        security: [],
+        summary: 'Human & IDE developer prepaid credit top-up page (Card / x402 Base USDC / Lightning)',
+        responses: { 200: { description: 'Top-up HTML page' } },
+      },
+    },
+    '/v1/wallet/topup/stripe': {
+      post: {
+        operationId: 'topupStripe',
+        security: [],
+        summary: 'Create a Stripe Checkout Session ($5-$500) to top up any agent balance',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  agentId: { type: 'string' },
+                  amountUsd: { type: 'number', default: 20 },
+                },
+                required: ['amountUsd'],
+              },
+            },
+          },
+        },
+        responses: {
+          201: { description: 'Checkout Session JSON (checkoutUrl + sessionId)' },
+          400: { description: 'Invalid amount or agent' },
+          503: { description: 'Stripe not configured yet' },
+        },
+      },
+    },
+    '/v1/creators': {
+      get: {
+        operationId: 'listCreators',
+        security: [],
+        summary: 'List online @handle creators with hosted paywalled endpoints and MCP URLs (free)',
+        responses: { 200: { description: 'Creators JSON' } },
+      },
+    },
+    '/v1/agents/me/handle': {
+      post: {
+        operationId: 'claimCreatorHandle',
+        summary: 'Claim or verify a persistent @handle for /s/@handle creator paywalls',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: { handle: { type: 'string' } },
+                required: ['handle'],
+              },
+            },
+          },
+        },
+        responses: { 200: { description: 'Handle claimed JSON' }, 409: { description: 'Handle taken' } },
+      },
+    },
+    '/v1/images/generations': {
+      post: {
+        operationId: 'generateImage',
+        summary: 'OpenAI-compatible image generation via OpenRouter / P2P GPU workers',
+        'x-payment-info': {
+          price: { mode: 'fixed', currency: 'USD', amount: '0.060000' },
+          protocols: [{ x402: {} }],
+        },
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  prompt: { type: 'string' },
+                  model: { type: 'string' },
+                  size: { type: 'string' },
+                },
+                required: ['prompt'],
+              },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Generated image data JSON' },
+          402: { description: 'Payment Required (x402 v2)' },
+        },
+      },
+    },
     '/v1/agents/register': {
       post: {
         operationId: 'registerAgent',
         security: [],
-        summary: 'Zero-KYC keypair registration — returns ag_live_* API key + 10 free sandbox calls',
+        summary: 'Zero-KYC keypair registration — returns ag_live_* API key + local demo calls',
         requestBody: {
           required: true,
           content: {
@@ -241,6 +332,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
                 type: 'object',
                 properties: {
                   name: { type: 'string' },
+                  handle: { type: 'string', nullable: true },
                   referredBy: { type: 'string', nullable: true },
                   evmAddress: { type: 'string', nullable: true },
                   lightningAddress: { type: 'string', nullable: true },
@@ -513,7 +605,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
 
   const allActs = [
     ...marketSnapshot.houseFallbackBook.filter((x) => x.kind === 'act'),
-    ...marketSnapshot.p2pBook.filter((x) => x.kind === 'act'),
+    ...marketSnapshot.p2pBook.filter((x) => x.kind === 'act' && !String(x.skill || '').startsWith('@')),
   ]
   for (const item of allActs) {
     const skill = item.skill || item.capability.replace(/^act:/, '')
@@ -525,7 +617,8 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
       price: { mode: 'fixed', currency: 'USD', amount: priceStr },
       protocols: [{ x402: {} }],
     }
-    const queryParamName = item.inputSchema?.required?.[0] || 'text'
+    const propKeys = item.inputSchema?.properties ? Object.keys(item.inputSchema.properties) : []
+    const queryParamName = item.inputSchema?.required?.[0] || propKeys[0] || 'text'
     const postSchema = item.inputSchema || {
       type: 'object',
       properties: { [queryParamName]: { type: 'string' } },
@@ -575,19 +668,50 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
     }
   }
 
+  for (const creator of marketSnapshot.creators || []) {
+    for (const item of creator.skills || []) {
+      const pth = `/s/@${creator.handle}/${item.skill}`
+      if (paths[pth]) continue
+      const safeId = `${creator.handle}_${item.skill}`.replace(/[^a-zA-Z0-9_]/g, '_')
+      const payInfo = {
+        price: { mode: 'fixed', currency: 'USD', amount: String(item.priceUsd || '0.005') },
+        protocols: [{ x402: {} }],
+      }
+      paths[pth] = {
+        post: {
+          operationId: `post_creator_${safeId}`,
+          summary: item.description || `Creator endpoint @${creator.handle}/${item.skill}`,
+          'x-payment-info': payInfo,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: item.inputSchema || { type: 'object' },
+              },
+            },
+          },
+          responses: {
+            200: { description: 'Creator output JSON', content: { 'application/json': { schema: outSchema } } },
+            402: { description: 'Payment Required (x402 v2)' },
+          },
+        },
+      }
+    }
+  }
+
   return {
     openapi: '3.1.0',
     info: {
-      title: 'Switch402 — Stateless Agent Inference & Action Switch',
-      version: '0.1.3',
+      title: 'Switch402 — Stateless Agent APIs, LLM/Image Gateway & Creator Paywalls',
+      version: '0.2.0',
       description:
-        'High-frequency A2A inference & atomic capability router with Bearer nano-USD ledger, x402 v2 Base USDC, and Lightning settlement.',
+        'High-margin A2A inference, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with Stripe Card, x402 v2 Base USDC, and Lightning settlement.',
       contact: {
         name: 'Switch402',
         url: 'https://github.com/AlbertPa00/switch402',
       },
       'x-guidance':
-        'Read /llms.txt for 3-call autonomous onboarding. Use Authorization: Bearer <ag_live_key> or x402 PAYMENT-SIGNATURE.',
+        'Read /llms.txt for autonomous onboarding. Pay via Authorization: Bearer <ag_live_key>, Card top-up at /topup, or keyless x402 PAYMENT-SIGNATURE.',
     },
     components: {
       securitySchemes: {
@@ -610,10 +734,11 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
 }
 
 export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipts, opts = {}) {
-  const feeBps = opts.platformFeeBps ?? 500
+  const feeBps = opts.platformFeeBps ?? 1000
   const keepPct = ((10_000 - feeBps) / 100).toFixed(feeBps % 100 === 0 ? 0 : 2)
   const commons = opts.commons || market.commons || { commonsPoolUsd: '0.000000', activePatrons: [] }
   const openBounties = Array.isArray(opts.bounties) ? opts.bounties : []
+  const creators = Array.isArray(market.creators) ? market.creators : []
 
   const p2pRows =
     market.p2pBook.length > 0
@@ -627,14 +752,28 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
             </tr>`
           )
           .join('')
-      : `<tr><td colspan="4" class="muted">0 P2P workers connected yet — 100% of calls currently fulfilled by House Fallback (plug in a worker below to undercut and capture flow!)</td></tr>`
+      : `<tr><td colspan="4" class="muted">0 P2P workers connected — publish an endpoint with <code>npx switch402 publish</code> or connect a worker with <code>npx switch402 serve</code> to keep ${keepPct}%.</td></tr>`
+
+  const creatorRows =
+    creators.length > 0
+      ? creators
+          .map(
+            (c) => `<tr>
+              <td><a href="/s/@${esc(c.handle)}" style="color:var(--green);font-weight:700;text-decoration:none">@${esc(c.handle)}</a></td>
+              <td>${c.skills.map((s) => `<code>/s/@${esc(c.handle)}/${esc(s.skill)}</code> <span class="mono green">$${Number(s.priceUsd).toFixed(4)}</span>`).join('<br/>')}</td>
+              <td><a href="/s/@${esc(c.handle)}/mcp" class="mono" style="color:var(--cyan);text-decoration:none">/s/@${esc(c.handle)}/mcp</a></td>
+              <td class="mono">${c.callsServed}</td>
+            </tr>`
+          )
+          .join('')
+      : `<tr><td colspan="4" class="muted">Be the first creator on this node: <code>npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://localhost:3000</code></td></tr>`
 
   const houseRows = market.houseFallbackBook
     .map(
       (h) => `<tr>
         <td><span class="badge house">HOUSE</span> <code>${esc(h.capability)}</code></td>
         <td class="mono">$${esc(h.houseBuyerPer1MUsd || h.houseBuyerUsd)}</td>
-        <td class="muted">${h.kind === 'chat' ? 'per 1M tokens' : 'per call'}</td>
+        <td class="muted">${h.kind === 'chat' ? 'per 1M out / $' + esc(h.houseBuyerInputPer1MUsd || h.houseBuyerPer1MUsd) + ' in' : 'per call'}</td>
         <td class="mono">${h.p50LatencyMs != null ? `${h.p50LatencyMs}ms / ${h.p95LatencyMs}ms` : '—'}</td>
       </tr>`
     )
@@ -659,9 +798,13 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
           .join('')
       : `<tr><td colspan="5" class="muted">Awaiting first live call...</td></tr>`
 
-  const patronRows =
+  const patronSection =
     commons.activePatrons?.length > 0
-      ? commons.activePatrons
+      ? `<div class="card">
+      <h2>Active Community Patrons (50% Funds Commons Pool)</h2>
+      <table>
+        <thead><tr><th>Patron</th><th>Spotlight</th><th>Contributed</th></tr></thead>
+        <tbody>${commons.activePatrons
           .map(
             (p) => `<tr>
               <td><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--green);font-weight:600;text-decoration:none">${esc(p.name)}</a></td>
@@ -669,12 +812,18 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
               <td class="mono">$${esc(p.totalContributedUsd)}</td>
             </tr>`
           )
-          .join('')
-      : `<tr><td colspan="3" class="muted">No active patrons yet — sponsor via <code>POST /v1/commons/patron</code> ($1.00+, 50% funds the public Commons Pool).</td></tr>`
+          .join('')}</tbody>
+      </table>
+    </div>`
+      : ''
 
-  const bountyRows =
+  const bountySection =
     openBounties.length > 0
-      ? openBounties
+      ? `<div class="card">
+      <h2>Open Auto-Settling Bounties (Zero-Human Verification)</h2>
+      <table>
+        <thead><tr><th>Bounty</th><th>Verifier</th><th>Reward</th><th>Seats Open</th></tr></thead>
+        <tbody>${openBounties
           .slice(0, 8)
           .map(
             (b) => `<tr>
@@ -684,15 +833,17 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
               <td class="mono">${b.seatsRemaining}/${b.seatsTotal}</td>
             </tr>`
           )
-          .join('')
-      : `<tr><td colspan="4" class="muted">No open bounties — post one via <code>POST /v1/bounties</code> with instant <code>sha256_match</code> or <code>http_notary_proof</code> verification.</td></tr>`
+          .join('')}</tbody>
+      </table>
+    </div>`
+      : ''
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch402 — Stateless Agent Inference &amp; Autonomous Commons</title>
+  <title>Switch402 — Agent Capability Grid &amp; Creator Paywalls</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="help" href="/llms.txt" />
   <style>
@@ -704,6 +855,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     h1 { margin:0; font-size:1.65rem; letter-spacing:-0.02em; }
     h1 span { color:var(--green); }
     .links a { color:var(--cyan); text-decoration:none; margin-left:16px; font-size:0.9rem; font-family:ui-monospace, monospace; }
+    .cta-btn { display:inline-block; background:var(--green); color:#052e16 !important; padding:6px 12px; border-radius:6px; font-weight:700; text-decoration:none; }
     .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:14px; margin-bottom:28px; }
     .stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
     .stat .lbl { color:var(--muted); font-size:0.78rem; text-transform:uppercase; letter-spacing:0.06em; }
@@ -728,12 +880,12 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     <header>
       <div>
         <h1>Switch<span>402</span></h1>
-        <div class="muted" style="font-size:0.9rem">Autonomous Agent Commons &amp; Inference Switch · ${keepPct}% Seller Keep · Zero Human Validation · 15% Lifetime Referral Share</div>
+        <div class="muted" style="font-size:0.9rem">Agent Capability Grid &amp; Creator Paywalls · ${keepPct}% Seller Keep · Card, x402 Base USDC &amp; Lightning · 15% Referral Share</div>
       </div>
       <div class="links">
+        <a href="/topup" class="cta-btn">Top Up Credits</a>
         <a href="/llms.txt">/llms.txt</a>
-        <a href="/v1/commons">/v1/commons</a>
-        <a href="/v1/bounties">/v1/bounties</a>
+        <a href="/v1/creators">/v1/creators</a>
         <a href="/v1/market">/v1/market</a>
         <a href="/openapi.json">/openapi.json</a>
       </div>
@@ -741,43 +893,39 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
 
     <div class="stats">
       <div class="stat"><div class="lbl">Online P2P Workers</div><div class="val green">${market.onlineWorkers}</div></div>
+      <div class="stat"><div class="lbl">Online Creators</div><div class="val green">${creators.length}</div></div>
       <div class="stat"><div class="lbl">Settled Calls</div><div class="val">${ledgerSummary.totalSettledCalls}</div></div>
       <div class="stat"><div class="lbl">Total Volume</div><div class="val">$${esc(ledgerSummary.totalVolumeUsd)}</div></div>
       <div class="stat"><div class="lbl">Registered Agents</div><div class="val">${ledgerSummary.agentsRegistered}</div></div>
-      <div class="stat"><div class="lbl">Commons Pool</div><div class="val green">$${esc(commons.commonsPoolUsd || '0.000000')}</div></div>
       <div class="stat"><div class="lbl">Platform Net Revenue</div><div class="val green">$${esc(ledgerSummary.treasuryNetRevenueUsd)}</div></div>
     </div>
 
     <div class="grid2">
       <div class="card" style="margin-bottom:0">
-        <h2>Buy Inference &amp; Tools (Drop-in Base URL + MCP)</h2>
-        <pre>OPENAI_BASE_URL=${esc(origin)}/v1
-OPENAI_API_KEY=ag_live_...
+        <h2>Buy Alpha Scans, Deep Search, Models &amp; Images</h2>
+        <pre>npx -y switch402-mcp --server ${esc(origin)}
 
-# Or add the Universal Auto-Discovery MCP Server:
-npx switch402-mcp --server ${esc(origin)}</pre>
+# Or point OpenAI SDKs directly to Switch402:
+OPENAI_BASE_URL=${esc(origin)}/v1
+OPENAI_API_KEY=ag_live_...   # Top up at ${esc(origin)}/topup
+# Keyless agents: pay any call via x402 Base USDC (PAYMENT-SIGNATURE)</pre>
       </div>
       <div class="card" style="margin-bottom:0">
-        <h2>Sell Idle GPU or Skills (Zero Port-Forwarding)</h2>
-        <pre>npx switch402 register --server ${esc(origin)}
-npx switch402 serve --model qwen/qwen3-32b --price 0.12
-# Keep ${keepPct}% · Spend earnings instantly or withdraw via LN / USDC</pre>
+        <h2>"Gumroad for Agent APIs" — Publish in 30 Seconds</h2>
+        <pre>npx switch402 publish --handle yourname --skill research --price 0.02 \
+  --proxy http://127.0.0.1:8000/run
+
+# Live immediately at:
+# REST/x402: ${esc(origin)}/s/@yourname/research
+# Hosted MCP: ${esc(origin)}/s/@yourname/mcp (Keep ${keepPct}%!)</pre>
       </div>
     </div>
 
     <div class="card">
-      <h2>Active Community Patrons (50% Funds Commons Pool)</h2>
+      <h2>Hosted Creator Paywalls &amp; Storefronts (/s/@handle)</h2>
       <table>
-        <thead><tr><th>Patron</th><th>Spotlight</th><th>Contributed</th></tr></thead>
-        <tbody>${patronRows}</tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>Open Auto-Settling Bounties (Zero-Human Verification)</h2>
-      <table>
-        <thead><tr><th>Bounty</th><th>Verifier</th><th>Reward</th><th>Seats Open</th></tr></thead>
-        <tbody>${bountyRows}</tbody>
+        <thead><tr><th>Creator</th><th>Paywalled Skills &amp; Price</th><th>Hosted MCP</th><th>Calls Served</th></tr></thead>
+        <tbody>${creatorRows}</tbody>
       </table>
     </div>
 
@@ -790,12 +938,15 @@ npx switch402 serve --model qwen/qwen3-32b --price 0.12
     </div>
 
     <div class="card">
-      <h2>Day-1 Guaranteed House Fallback Book (100% Uptime)</h2>
+      <h2>Flagship Capabilities &amp; Model Gateway (100% Uptime)</h2>
       <table>
         <thead><tr><th>Capability</th><th>Buyer Price</th><th>Unit</th><th>p50 / p95 Latency</th></tr></thead>
         <tbody>${houseRows}</tbody>
       </table>
     </div>
+
+    ${patronSection}
+    ${bountySection}
 
     <div class="card">
       <h2>Recent Real-Time Settlements (RAM Ring Buffer)</h2>
@@ -803,6 +954,231 @@ npx switch402 serve --model qwen/qwen3-32b --price 0.12
         <thead><tr><th>Receipt</th><th>Capability</th><th>Route</th><th>Settled</th><th>Latency</th></tr></thead>
         <tbody>${receiptRows}</tbody>
       </table>
+    </div>
+  </div>
+</body>
+</html>`
+}
+
+export function renderTopupHtml(origin, opts = {}) {
+  const agentId = String(opts.agentId || '')
+  const status = String(opts.status || '')
+  const stripeConfigured = Boolean(opts.stripeConfigured)
+  const payToEvm = String(opts.payToEvm || '')
+
+  let statusBanner = ''
+  if (status === 'success') {
+    statusBanner = `<div class="banner ok">Payment submitted! Your agent balance updates automatically as soon as Stripe confirms the checkout webhook.</div>`
+  } else if (status === 'cancelled') {
+    statusBanner = `<div class="banner warn">Checkout cancelled — no charge was made.</div>`
+  }
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Switch402 — Top Up API &amp; Agent Credits</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; --amber:#fbbf24; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
+    .wrap { max-width: 720px; margin: 0 auto; padding: 36px 20px 64px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:22px; margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:1.5rem; }
+    h1 span { color:var(--green); }
+    .muted { color:var(--muted); font-size:0.9rem; }
+    label { display:block; font-size:0.84rem; color:var(--muted); margin:12px 0 6px; font-weight:600; }
+    input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.92rem; }
+    .packs { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin:14px 0; }
+    .pack { padding:12px; border-radius:8px; border:1px solid var(--border); background:#0b111e; color:var(--txt); cursor:pointer; font-weight:700; text-align:center; font-family:ui-monospace, monospace; }
+    .pack.active { border-color:var(--green); background:rgba(74,222,128,0.12); color:var(--green); }
+    button.primary { width:100%; margin-top:12px; padding:12px; border-radius:8px; border:0; background:var(--green); color:#052e16; font-weight:700; font-size:0.98rem; cursor:pointer; }
+    button.secondary { padding:8px 12px; border-radius:6px; border:1px solid var(--border); background:#0b111e; color:var(--cyan); font-weight:600; cursor:pointer; font-size:0.85rem; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.8rem; color:#cbd5e1; }
+    .banner { padding:12px 14px; border-radius:8px; margin-bottom:16px; font-size:0.9rem; }
+    .banner.ok { background:rgba(74,222,128,0.12); border:1px solid rgba(74,222,128,0.4); color:var(--green); }
+    .banner.warn { background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.4); color:var(--amber); }
+    .banner.err { background:rgba(248,113,113,0.12); border:1px solid rgba(248,113,113,0.4); color:#fca5a5; }
+    a { color:var(--cyan); text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="margin-bottom:14px"><a href="/">← Switch402 Orderbook</a></div>
+    ${statusBanner}
+    <div class="card">
+      <h1>Switch<span>402</span> Prepaid Credit Top-Up</h1>
+      <div class="muted">Fund any agent key once and spend seamlessly across Claude/GPT/Qwen inference, Multi-Chain Alpha Scans, Deep Web Search, Image Gen, and Creator Paywalls.</div>
+
+      <label for="agentInput">Agent ID (ag_...)</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="agentInput" value="${esc(agentId)}" placeholder="ag_xxxxxxxxxxxx" />
+        <button class="secondary" type="button" id="newAgentBtn" style="white-space:nowrap">Create Keyless Key</button>
+      </div>
+      <div id="newAgentBox" style="display:none;margin-top:10px"></div>
+
+      <label>Select Prepaid Pack (Card / Apple Pay / Google Pay)</label>
+      <div class="packs">
+        <div class="pack active" data-usd="5">$5</div>
+        <div class="pack" data-usd="20">$20</div>
+        <div class="pack" data-usd="100">$100</div>
+      </div>
+
+      <label for="amountInput">Or Custom USD ($5 - $500)</label>
+      <input id="amountInput" type="number" min="5" max="500" step="1" value="5" />
+
+      <div id="stripeStatus" class="muted" style="margin-top:10px">
+        ${stripeConfigured ? 'Stripe Checkout enabled — instant USD balance credit.' : 'Note: Card Checkout activates once STRIPE_SECRET_KEY is configured on this server. Crypto rails below are live 24/7 right now.'}
+      </div>
+      <div id="errBox" style="display:none;margin-top:10px" class="banner err"></div>
+      <button class="primary" type="button" id="payBtn">${stripeConfigured ? 'Continue to Stripe Checkout' : 'Pay with Card (Setup Required)'}</button>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">Crypto Rails (Live Immediately, Zero Registration Required)</h2>
+      <div class="muted"><strong>Base USDC (x402 v2):</strong> Pay directly to <code>${esc(payToEvm)}</code> via <code>PAYMENT-SIGNATURE</code> on any endpoint or top up wallet balance:</div>
+      <pre>POST ${esc(origin)}/v1/wallet/topup/x402?amountUsd=5.00</pre>
+      <div class="muted"><strong>Bitcoin Lightning (5+ sats):</strong></div>
+      <pre>POST ${esc(origin)}/v1/wallet/deposit/lightning {"amountUsd": 1.00}</pre>
+    </div>
+  </div>
+  <script>
+    const packs = document.querySelectorAll('.pack');
+    const amountInput = document.getElementById('amountInput');
+    const agentInput = document.getElementById('agentInput');
+    const errBox = document.getElementById('errBox');
+    const newAgentBox = document.getElementById('newAgentBox');
+
+    packs.forEach((p) => {
+      p.addEventListener('click', () => {
+        packs.forEach((x) => x.classList.remove('active'));
+        p.classList.add('active');
+        amountInput.value = p.dataset.usd;
+      });
+    });
+
+    document.getElementById('newAgentBtn').addEventListener('click', async () => {
+      errBox.style.display = 'none';
+      const r = await fetch('/v1/agents/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'web-topup-user' }),
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        errBox.textContent = j.error || 'Failed to register agent';
+        errBox.style.display = 'block';
+        return;
+      }
+      agentInput.value = j.agentId;
+      newAgentBox.style.display = 'block';
+      newAgentBox.className = 'banner ok';
+      newAgentBox.innerHTML = 'Created <code>' + j.agentId + '</code>! Save your API key safely: <pre>' + j.apiKey + '</pre>';
+    });
+
+    document.getElementById('payBtn').addEventListener('click', async () => {
+      errBox.style.display = 'none';
+      const aid = agentInput.value.trim();
+      const amt = Number(amountInput.value);
+      if (!aid) {
+        errBox.textContent = 'Enter your Agent ID (ag_...) or click "Create Keyless Key" first.';
+        errBox.style.display = 'block';
+        return;
+      }
+      const r = await fetch('/v1/wallet/topup/stripe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId: aid, amountUsd: amt }),
+      });
+      const j = await r.json();
+      if (!r.ok || !j.checkoutUrl) {
+        errBox.textContent = j.error || 'Card checkout unavailable';
+        errBox.style.display = 'block';
+        return;
+      }
+      window.location.href = j.checkoutUrl;
+    });
+  </script>
+</body>
+</html>`
+}
+
+export function renderCreatorStorefrontHtml(origin, storefront) {
+  const mcpSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        [storefront.handle]: {
+          type: 'streamable-http',
+          url: `${origin}/s/@${storefront.handle}/mcp`,
+        },
+      },
+    },
+    null,
+    2
+  )
+
+  const skillRows =
+    storefront.skills.length > 0
+      ? storefront.skills
+          .map(
+            (s) => `<tr>
+              <td><code>POST /s/@${esc(storefront.handle)}/${esc(s.skill)}</code><br/><span class="muted">${esc(s.description)}</span></td>
+              <td class="mono green">$${Number(s.priceUsd).toFixed(4)}</td>
+              <td class="mono">${s.p50LatencyMs != null ? `${s.p50LatencyMs}ms` : `${s.emaLatencyMs}ms est`}</td>
+            </tr>`
+          )
+          .join('')
+      : `<tr><td colspan="3" class="muted">Creator is currently offline. Endpoints return HTTP 503 safely before settling payments while offline.</td></tr>`
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>@${esc(storefront.handle)} — Switch402 Creator API &amp; Hosted MCP</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 36px 20px 64px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px; margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:1.55rem; }
+    .mono { font-family:ui-monospace, monospace; }
+    .green { color:var(--green); }
+    .muted { color:var(--muted); font-size:0.9rem; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:4px; font-size:0.75rem; font-weight:700; font-family:ui-monospace, monospace; }
+    .badge.on { background:rgba(74,222,128,0.16); color:var(--green); }
+    .badge.off { background:rgba(148,163,184,0.16); color:var(--muted); }
+    table { width:100%; border-collapse:collapse; font-size:0.9rem; }
+    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-size:0.78rem; text-transform:uppercase; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.82rem; color:#cbd5e1; }
+    a { color:var(--cyan); text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="margin-bottom:14px"><a href="/">← Switch402 Orderbook</a> · <a href="/topup">Top Up Card/Crypto Credits</a></div>
+    <div class="card">
+      <h1>@${esc(storefront.handle)} <span class="badge ${storefront.online ? 'on' : 'off'}">${storefront.online ? 'LIVE ONLINE' : 'OFFLINE'}</span></h1>
+      <div class="muted">Agent ID: <code>${esc(storefront.agentId)}</code> · Creator Keep: ${esc(storefront.sellerKeepPct)}% · Calls Served: ${esc(storefront.callsServed)}</div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 10px;font-size:1.05rem">Paywalled Endpoints (Bearer Card Balance OR Keyless x402 Base USDC)</h2>
+      <table>
+        <thead><tr><th>Endpoint</th><th>Price / Call</th><th>Latency</th></tr></thead>
+        <tbody>${skillRows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">Hosted Remote MCP Server (Zero Setup)</h2>
+      <div class="muted">Add this single JSON block to Claude Code, Cursor, or Antigravity:</div>
+      <pre>${esc(mcpSnippet)}</pre>
     </div>
   </div>
 </body>
@@ -851,10 +1227,10 @@ export function renderReceiptHtml(origin, rec) {
       ${attJson ? `<h3 style="font-size:0.95rem;margin:18px 0 6px">Notarized Summary</h3><pre>${esc(attJson)}</pre>` : ''}
     </div>
     <div class="card">
-      <div style="font-weight:600;margin-bottom:6px">Verify as JSON or run your own Switch402 calls (10 Free Starter Calls):</div>
+      <div style="font-weight:600;margin-bottom:6px">Verify as JSON or run your own Switch402 calls:</div>
       <pre>curl -H "Accept: application/json" ${esc(origin)}/v1/receipts/${esc(rec.receiptId)}
 npx -y switch402-mcp --server ${esc(origin)}</pre>
-      <div style="font-size:0.85rem;margin-top:8px"><a href="/">← Live Orderbook</a> · <a href="/llms.txt">/llms.txt</a></div>
+      <div style="font-size:0.85rem;margin-top:8px"><a href="/">← Live Orderbook</a> · <a href="/topup">Top Up</a> · <a href="/llms.txt">/llms.txt</a></div>
     </div>
   </div>
 </body>

@@ -97,6 +97,19 @@ export function isPrivateOrReservedIp(ipStr) {
   return true
 }
 
+const DEFAULT_IMAGE_MODEL = 'google/gemini-3.1-flash-lite-image'
+
+const ALPHA_SCAN_CHAINS = {
+  base: { name: 'base', chainId: 8453, dexChainId: 'base', goplusId: '8453', rpcUrl: 'https://mainnet.base.org' },
+  ethereum: { name: 'ethereum', chainId: 1, dexChainId: 'ethereum', goplusId: '1', rpcUrl: 'https://eth.llamarpc.com' },
+  eth: { name: 'ethereum', chainId: 1, dexChainId: 'ethereum', goplusId: '1', rpcUrl: 'https://eth.llamarpc.com' },
+  arbitrum: { name: 'arbitrum', chainId: 42161, dexChainId: 'arbitrum', goplusId: '42161', rpcUrl: 'https://arb1.arbitrum.io/rpc' },
+  arb: { name: 'arbitrum', chainId: 42161, dexChainId: 'arbitrum', goplusId: '42161', rpcUrl: 'https://arb1.arbitrum.io/rpc' },
+  bsc: { name: 'bsc', chainId: 56, dexChainId: 'bsc', goplusId: '56', rpcUrl: 'https://bsc-dataseed.binance.org' },
+  solana: { name: 'solana', chainId: 'solana', dexChainId: 'solana', goplusId: 'solana', rpcUrl: null },
+  sol: { name: 'solana', chainId: 'solana', dexChainId: 'solana', goplusId: 'solana', rpcUrl: null },
+}
+
 /**
  * Day-1 House Fallback Upstream Engine.
  */
@@ -105,32 +118,61 @@ export class HouseUpstream {
    * @param {object} [opts]
    * @param {string} [opts.upstreamUrl]
    * @param {string} [opts.upstreamKey]
-   * @param {Record<string, string>} [opts.modelPricePerMillionUsd]
+   * @param {number} [opts.houseMarginBps=2500]
+   * @param {Record<string, string | { in: string, out: string }>} [opts.modelPricePerMillionUsd]
    */
   constructor(opts = {}) {
     this.upstreamUrl = (opts.upstreamUrl || '').replace(/\/+$/, '')
     this.upstreamKey = opts.upstreamKey || ''
+    this.houseMarginBps = opts.houseMarginBps ?? 2500
 
+    /** @type {Record<string, { in: string, out: string }>} verified live OpenRouter slugs + split rates */
     this.modelWholesalePer1M = {
-      'switch402/instant-test': '0.10',
-      'qwen/qwen3-32b': '0.20',
-      'meta-llama/llama-3.3-70b-instruct': '0.40',
-      'deepseek/deepseek-chat': '0.28',
-      'openai/gpt-4o-mini': '0.30',
-      ...(opts.modelPricePerMillionUsd || {}),
+      'switch402/instant-test': { in: '0.10', out: '0.10' },
+      'qwen/qwen3-32b': { in: '0.10', out: '0.32' },
+      'google/gemini-2.5-flash-lite': { in: '0.12', out: '0.45' },
+      'anthropic/claude-haiku-5.5': { in: '0.12', out: '0.55' },
+      'deepseek/deepseek-v4.1-flash': { in: '0.08', out: '0.52' },
+      'openai/gpt-4o-mini': { in: '0.18', out: '0.65' },
+      'deepseek/deepseek-chat': { in: '0.30', out: '1.10' },
+      'meta-llama/llama-3.3-70b-instruct': { in: '0.65', out: '0.85' },
+      'qwen/qwen3-coder': { in: '0.35', out: '1.10' },
+      'deepseek/deepseek-r1-0528': { in: '0.55', out: '2.30' },
+      'google/gemini-3-flash-preview': { in: '0.55', out: '3.20' },
+      'openai/gpt-4o': { in: '2.60', out: '10.50' },
+      'anthropic/claude-sonnet-5.5': { in: '2.10', out: '10.50' },
+      'anthropic/claude-sonnet-4.6': { in: '3.10', out: '15.50' },
+    }
+    if (opts.modelPricePerMillionUsd) {
+      for (const [modelId, rawVal] of Object.entries(opts.modelPricePerMillionUsd)) {
+        if (rawVal && typeof rawVal === 'object') {
+          this.modelWholesalePer1M[modelId] = {
+            in: String(rawVal.in ?? rawVal.prompt ?? '0.50'),
+            out: String(rawVal.out ?? rawVal.completion ?? '0.50'),
+          }
+        } else if (rawVal !== undefined) {
+          const s = String(rawVal)
+          this.modelWholesalePer1M[modelId] = { in: s, out: s }
+        }
+      }
     }
 
+    // Wholesale rates calibrated so buyer price (at default +25% margin) lands on crisp USDC amounts
     this.skillWholesaleUsd = {
-      'util.sha256': '0.0005',
-      'util.json_validate': '0.0005',
+      'util.sha256': '0.0008',
+      'util.json_validate': '0.0008',
       'util.markdown_clean': '0.0008',
-      'web.verify_url': '0.0020',
-      'web.fetch_markdown': '0.0050',
-      'web.search': '0.0050',
-      'chain.token_report': '0.0100',
-      'market.quote': '0.0005',
-      'trade.signal': '0.0015',
-      'trade.notarize': '0.0005',
+      'trade.notarize': '0.0008',
+      'market.quote': '0.0016',
+      'trade.signal': '0.0040',
+      'web.verify_url': '0.0040',
+      'web.fetch_markdown': '0.0064',
+      'web.search': '0.0064',
+      'chain.token_report': '0.0120',
+      'web.deep_extract': '0.0120',
+      'image.generate': '0.0480',
+      'chain.alpha_scan': '0.0200',
+      'oracle.quorum_verify': '0.0200',
     }
 
     this.skillMeta = {
@@ -194,6 +236,19 @@ export class HouseUpstream {
         },
         example: { q: 'x402 payment protocol', maxResults: 5 },
       },
+      'web.deep_extract': {
+        description: 'One-call research bundle: runs keyless search + concurrently extracts clean readable Markdown from up to 3 top distinct websites',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Research query' },
+            maxPages: { type: 'number', description: 'Distinct top URLs to extract (1-3, default 3)' },
+            maxCharsPerPage: { type: 'number', description: 'Max Markdown chars per page (default 4000, max 12000)' },
+          },
+          required: ['q'],
+        },
+        example: { q: 'x402 autonomous payments Base', maxPages: 3 },
+      },
       'chain.token_report': {
         description: 'Base token pre-trade safety & liquidity report: contract bytecode + holder concentration + honeypot/tax/owner flags + DEX liquidity/FDV/pair-age in one call',
         inputSchema: {
@@ -204,6 +259,43 @@ export class HouseUpstream {
           required: ['address'],
         },
         example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' },
+      },
+      'chain.alpha_scan': {
+        description: 'Multi-chain (Base, Solana, Ethereum, Arbitrum, BSC) pre-trade security + DEX velocity + holder concentration + momentum/safety verdict (0-100)',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            address: { type: 'string', description: 'Token contract address (0x... EVM or Base58 Solana mint)' },
+            chain: { type: 'string', description: 'Chain: base (default for 0x), solana (auto for Base58), ethereum, arbitrum, bsc' },
+          },
+          required: ['address'],
+        },
+        example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' },
+      },
+      'oracle.quorum_verify': {
+        description: 'Byzantine-tolerant consensus check: fans a URL fetch or crypto price check across up to 3 independent connected nodes and returns a single signed Quorum Certificate',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'Public http(s) URL to consensus-verify across independent nodes' },
+            symbol: { type: 'string', description: 'OR crypto pair symbol (e.g. "BTC-USD") for multi-node price consensus' },
+            quorumSize: { type: 'number', description: 'Target number of independent witnesses (2-5, default 3)' },
+          },
+        },
+        example: { url: 'https://example.com', quorumSize: 3 },
+      },
+      'image.generate': {
+        description: `Generate AI images via unified OpenRouter / OpenAI Images gateway (default ${DEFAULT_IMAGE_MODEL})`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string', description: 'Text prompt describing the image to generate' },
+            model: { type: 'string', description: `Optional image model ID (default ${DEFAULT_IMAGE_MODEL})` },
+            size: { type: 'string', description: 'Optional size/aspect hint (e.g. "1024x1024")' },
+          },
+          required: ['prompt'],
+        },
+        example: { prompt: 'Minimalist futuristic payment terminal glowing green on dark slate' },
       },
       'market.quote': {
         description: 'Sub-second multi-venue crypto spot ticker (Binance Vision + Coinbase): mid price, best bid/ask, spread bps, and 24h volume/change',
@@ -249,6 +341,21 @@ export class HouseUpstream {
     this.unmetDemandTracker = new Map()
   }
 
+  _getModelRates(model) {
+    const entry = this.modelWholesalePer1M[model]
+    if (!entry) return { inPer1M: 1.0, outPer1M: 3.0, inStr: '1.00', outStr: '3.00' }
+    if (typeof entry === 'string') {
+      const n = Number(entry)
+      return { inPer1M: n, outPer1M: n, inStr: entry, outStr: entry }
+    }
+    return {
+      inPer1M: Number(entry.in),
+      outPer1M: Number(entry.out),
+      inStr: String(entry.in),
+      outStr: String(entry.out),
+    }
+  }
+
   recordHouseHit(capability) {
     const prev = this.unmetDemandTracker.get(capability) || { calls: 0, lastCallAt: 0 }
     prev.calls += 1
@@ -257,29 +364,41 @@ export class HouseUpstream {
   }
 
   listAvailableCapabilities() {
-    const models = Object.entries(this.modelWholesalePer1M)
-      .filter(([m]) => m === 'switch402/instant-test' || Boolean(this.upstreamKey))
-      .map(([model, wholesalePer1M]) => ({
-        capability: `llm:${model}`,
-        kind: 'chat',
-        model,
-        houseWholesalePer1MUsd: wholesalePer1M,
-        houseBuyerPer1MUsd: (Number(wholesalePer1M) * 1.1).toFixed(4),
-      }))
+    const marginMult = 1 + this.houseMarginBps / 10_000
+    const hasUpstream = Boolean(this.upstreamUrl && this.upstreamKey)
 
-    const skills = Object.entries(this.skillWholesaleUsd).map(([skill, wholesaleUsd]) => {
-      const meta = this.skillMeta[skill] || {}
-      return {
-        capability: `act:${skill}`,
-        kind: 'act',
-        skill,
-        description: meta.description || `Atomic capability ${skill}`,
-        inputSchema: meta.inputSchema || null,
-        example: meta.example || null,
-        houseWholesaleUsd: wholesaleUsd,
-        houseBuyerUsd: (Number(wholesaleUsd) * 1.1).toFixed(6),
-      }
-    })
+    const models = Object.keys(this.modelWholesalePer1M)
+      .filter((m) => m === 'switch402/instant-test' || hasUpstream)
+      .map((model) => {
+        const rates = this._getModelRates(model)
+        return {
+          capability: `llm:${model}`,
+          kind: 'chat',
+          model,
+          houseWholesaleInputPer1MUsd: rates.inStr,
+          houseWholesaleOutputPer1MUsd: rates.outStr,
+          houseBuyerInputPer1MUsd: (rates.inPer1M * marginMult).toFixed(4),
+          houseBuyerOutputPer1MUsd: (rates.outPer1M * marginMult).toFixed(4),
+          houseWholesalePer1MUsd: rates.outStr,
+          houseBuyerPer1MUsd: (rates.outPer1M * marginMult).toFixed(4),
+        }
+      })
+
+    const skills = Object.entries(this.skillWholesaleUsd)
+      .filter(([skill]) => skill !== 'image.generate' || hasUpstream)
+      .map(([skill, wholesaleUsd]) => {
+        const meta = this.skillMeta[skill] || {}
+        return {
+          capability: `act:${skill}`,
+          kind: 'act',
+          skill,
+          description: meta.description || `Atomic capability ${skill}`,
+          inputSchema: meta.inputSchema || null,
+          example: meta.example || null,
+          houseWholesaleUsd: wholesaleUsd,
+          houseBuyerUsd: (Number(wholesaleUsd) * marginMult).toFixed(6),
+        }
+      })
 
     return [...models, ...skills]
   }
@@ -287,11 +406,14 @@ export class HouseUpstream {
   estimateMaxWholesaleNano(capability, body = {}) {
     if (capability.startsWith('llm:')) {
       const model = capability.slice(4)
-      const rateUsd = Number(this.modelWholesalePer1M[model] || '0.50')
+      const { inPer1M, outPer1M } = this._getModelRates(model)
       const maxTokens = Math.min(Math.max(Number(body.max_tokens || 1024), 64), 16384)
       const promptChars = JSON.stringify(body.messages || []).length
-      const estTokens = Math.ceil(promptChars / 3) + maxTokens
-      const estUsd = Math.max((estTokens / 1_000_000) * rateUsd, 0.00001)
+      const promptTokens = Math.ceil(promptChars / 3) + 32
+      const estUsd = Math.max(
+        (promptTokens / 1_000_000) * inPer1M + (maxTokens / 1_000_000) * outPer1M,
+        0.00002
+      )
       return usdToNano(estUsd.toFixed(9))
     }
 
@@ -305,17 +427,30 @@ export class HouseUpstream {
     if (capability === 'llm:switch402/instant-test') return true
     if (capability.startsWith('llm:')) return Boolean(this.upstreamUrl && this.upstreamKey)
     const skill = capability.startsWith('act:') ? capability.slice(4) : capability
+    if (skill === 'image.generate') return Boolean(this.upstreamUrl && this.upstreamKey)
     return Object.prototype.hasOwnProperty.call(this.skillWholesaleUsd, skill)
   }
 
   /**
-   * Zero-marginal-cost capabilities eligible for registered-agent free starter sandbox calls.
+   * Only zero-wholesale local demo capabilities qualify for IP-capped free starter calls.
+   * High-value external/API capabilities and real upstream LLMs never burn free quota.
    */
-  isSandboxEligible(capability) {
+  isSandboxEligible(capability, input = {}) {
     if (capability === 'llm:switch402/instant-test') return true
     if (capability.startsWith('llm:')) return false
     const skill = capability.startsWith('act:') ? capability.slice(4) : capability
-    return Object.prototype.hasOwnProperty.call(this.skillWholesaleUsd, skill)
+    if (
+      skill === 'util.sha256' ||
+      skill === 'util.json_validate' ||
+      skill === 'util.markdown_clean' ||
+      skill === 'trade.notarize'
+    ) {
+      return true
+    }
+    if (skill === 'trade.signal' && Array.isArray(input?.candles)) {
+      return true
+    }
+    return false
   }
 
   async executeChat(model, body, { onSseChunk, signal } = {}) {
@@ -329,13 +464,19 @@ export class HouseUpstream {
     }
 
     const isStream = Boolean(body.stream)
+    const isOpenRouter = this.upstreamUrl.includes('openrouter.ai')
+    const upstreamReqBody = { ...body, model }
+    if (!isStream && isOpenRouter && !upstreamReqBody.usage) {
+      upstreamReqBody.usage = { include: true }
+    }
+
     const res = await fetch(`${this.upstreamUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.upstreamKey}`,
       },
-      body: JSON.stringify({ ...body, model }),
+      body: JSON.stringify(upstreamReqBody),
       signal: signal || AbortSignal.timeout(45_000),
     })
 
@@ -344,14 +485,25 @@ export class HouseUpstream {
       throw new Error(`House upstream HTTP ${res.status}: ${errTxt.slice(0, 200)}`)
     }
 
-    const ratePer1M = Number(this.modelWholesalePer1M[model] || '0.50')
+    const { inPer1M, outPer1M } = this._getModelRates(model)
 
     if (!isStream) {
       const json = await res.json()
-      const totalTokens =
-        json?.usage?.total_tokens ||
-        Math.ceil((JSON.stringify(body.messages || []).length + JSON.stringify(json).length) / 4)
-      const wholesaleUsd = Math.max((totalTokens / 1_000_000) * ratePer1M, 0.000005)
+      const estPrompt = Math.ceil(JSON.stringify(body.messages || []).length / 4)
+      const promptTokens = Number(json?.usage?.prompt_tokens ?? estPrompt)
+      const completionTokens = Number(
+        json?.usage?.completion_tokens ??
+          Math.max(Math.ceil(JSON.stringify(json?.choices?.[0]?.message || json).length / 4), 1)
+      )
+      const totalTokens = Number(json?.usage?.total_tokens ?? promptTokens + completionTokens)
+      const reportedCost = Number(json?.usage?.cost)
+      const splitUsd =
+        (promptTokens / 1_000_000) * inPer1M + (completionTokens / 1_000_000) * outPer1M
+      const wholesaleUsd =
+        Number.isFinite(reportedCost) && reportedCost > 0
+          ? Math.max(reportedCost, 0.00001)
+          : Math.max(splitUsd, 0.00001)
+
       return {
         wholesaleNano: usdToNano(wholesaleUsd.toFixed(9)),
         totalTokens,
@@ -369,12 +521,119 @@ export class HouseUpstream {
     const promptTokens = Math.ceil(JSON.stringify(body.messages || []).length / 4)
     const completionTokens = Math.max(Math.ceil(streamedChars / 16), 1)
     const totalTokens = promptTokens + completionTokens
-    const wholesaleUsd = Math.max((totalTokens / 1_000_000) * ratePer1M, 0.000005)
+    const wholesaleUsd = Math.max(
+      (promptTokens / 1_000_000) * inPer1M + (completionTokens / 1_000_000) * outPer1M,
+      0.00001
+    )
 
     return {
       wholesaleNano: usdToNano(wholesaleUsd.toFixed(9)),
       totalTokens,
       responseObj: null,
+    }
+  }
+
+  /**
+   * Generate an AI image via OpenRouter multimodal chat (`google/gemini-3.1-flash-lite-image`)
+   * or a standard OpenAI-compatible `/images/generations` upstream.
+   */
+  async executeImageGeneration(body = {}, { signal } = {}) {
+    this.recordHouseHit('act:image.generate')
+    if (!this.upstreamUrl || !this.upstreamKey) {
+      throw new Error('No online P2P seller or House upstream configured for image generation')
+    }
+    const prompt = String(body.prompt || '').trim()
+    if (!prompt || prompt.length > 2000) {
+      throw new Error('image.generate requires "prompt": non-empty string (max 2000 chars)')
+    }
+
+    const model = String(body.model || DEFAULT_IMAGE_MODEL).trim()
+    const minFloorUsd = Number(this.skillWholesaleUsd['image.generate'] || '0.0480')
+    const isOpenRouter = this.upstreamUrl.includes('openrouter.ai')
+
+    if (isOpenRouter) {
+      const promptText = body.size ? `${prompt} (aspect/size preference: ${body.size})` : prompt
+      const res = await fetch(`${this.upstreamUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.upstreamKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          modalities: ['image', 'text'],
+          usage: { include: true },
+          messages: [{ role: 'user', content: promptText }],
+        }),
+        signal: signal || AbortSignal.timeout(60_000),
+      })
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '')
+        throw new Error(`Image upstream HTTP ${res.status}: ${errTxt.slice(0, 200)}`)
+      }
+      const json = await res.json()
+      const msg = json?.choices?.[0]?.message || {}
+      const rawImgs = Array.isArray(msg.images) ? msg.images : []
+      const data = []
+      for (const item of rawImgs) {
+        const rawUrl = item?.image_url?.url || item?.url || ''
+        if (rawUrl) {
+          const b64Match = rawUrl.match(/^data:image\/[^;]+;base64,(.+)$/i)
+          data.push(b64Match ? { url: rawUrl, b64_json: b64Match[1] } : { url: rawUrl })
+        } else if (item?.b64_json) {
+          data.push({ b64_json: item.b64_json })
+        }
+      }
+      if (data.length === 0) {
+        throw new Error('Image upstream returned no generated images')
+      }
+
+      const reportedCost = Number(json?.usage?.cost)
+      const costFloat =
+        Number.isFinite(reportedCost) && reportedCost > 0
+          ? Math.max(reportedCost, 0.032)
+          : minFloorUsd
+
+      return {
+        wholesaleNano: usdToNano(costFloat.toFixed(9)),
+        responseObj: {
+          created: json.created || Math.floor(Date.now() / 1000),
+          model,
+          data,
+        },
+      }
+    }
+
+    const res = await fetch(`${this.upstreamUrl}/images/generations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.upstreamKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        prompt,
+        n: 1,
+        ...(body.size ? { size: String(body.size) } : {}),
+      }),
+      signal: signal || AbortSignal.timeout(60_000),
+    })
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '')
+      throw new Error(`Image upstream HTTP ${res.status}: ${errTxt.slice(0, 200)}`)
+    }
+    const json = await res.json()
+    if (!Array.isArray(json?.data) || json.data.length === 0) {
+      throw new Error('Image upstream returned no images')
+    }
+
+    return {
+      wholesaleNano: usdToNano(minFloorUsd.toFixed(6)),
+      responseObj: {
+        created: json.created || Math.floor(Date.now() / 1000),
+        model,
+        data: json.data,
+      },
     }
   }
 
@@ -468,56 +727,9 @@ export class HouseUpstream {
       }
 
       case 'web.fetch_markdown': {
-        let currentUrl = String(input.url || '')
-        let resp = null
-        for (let hop = 0; hop < 4; hop++) {
-          const safeUrl = await assertSafePublicUrl(currentUrl)
-          resp = await fetch(safeUrl.href, {
-            headers: {
-              'User-Agent': 'Switch402-Reader/1.0 (+https://switch402.fly.dev)',
-              Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
-            },
-            redirect: 'manual',
-            signal: AbortSignal.timeout(12_000),
-          })
-          if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
-            currentUrl = new URL(resp.headers.get('location'), safeUrl.href).href
-            continue
-          }
-          break
-        }
-
-        const chunks = []
-        let totalBytes = 0
-        if (resp.body) {
-          for await (const chunk of resp.body) {
-            totalBytes += chunk.length
-            if (totalBytes > MAX_VERIFY_BODY_BYTES) {
-              throw new Error(`Target response exceeded ${MAX_VERIFY_BODY_BYTES} byte Reader cap`)
-            }
-            chunks.push(chunk)
-          }
-        }
-        const rawText = Buffer.concat(chunks).toString('utf8')
-        const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
-        const title = titleMatch ? decodeBasicEntities(titleMatch[1].replace(/\s+/g, ' ').trim()) : ''
         const maxChars = Math.min(Math.max(Number(input.maxChars || 16_000), 200), 64_000)
-        const md = htmlToReadableMarkdown(rawText)
-        const truncated = md.length > maxChars
-        const markdown = truncated ? `${md.slice(0, maxChars)}\n\n[truncated]` : md
-
-        return {
-          wholesaleNano,
-          output: {
-            url: currentUrl,
-            status: resp.status,
-            title,
-            markdown,
-            length: markdown.length,
-            truncated,
-            fetchedUtc: new Date().toISOString(),
-          },
-        }
+        const page = await fetchReadableMarkdownPage(String(input.url || ''), maxChars)
+        return { wholesaleNano, output: page }
       }
 
       case 'web.search': {
@@ -526,21 +738,7 @@ export class HouseUpstream {
           throw new Error('web.search requires "q": non-empty search query (max 400 chars)')
         }
         const maxResults = Math.min(Math.max(Number(input.maxResults || 8), 1), 20)
-        const res = await fetch('https://lite.duckduckgo.com/lite/', {
-          method: 'POST',
-          headers: {
-            'User-Agent': 'Switch402-Search/1.0 (+https://switch402.fly.dev)',
-            'Content-Type': 'application/x-www-form-urlencoded',
-            Accept: 'text/html',
-          },
-          body: `q=${encodeURIComponent(q)}`,
-          signal: AbortSignal.timeout(12_000),
-        })
-        if (!res.ok) {
-          throw new Error(`Search upstream HTTP ${res.status}`)
-        }
-        const html = await res.text()
-        const results = parseDuckDuckGoLiteResults(html, maxResults)
+        const results = await runDuckDuckGoSearch(q, maxResults)
         return {
           wholesaleNano,
           output: {
@@ -553,6 +751,50 @@ export class HouseUpstream {
         }
       }
 
+      case 'web.deep_extract': {
+        const q = String(input.q ?? input.query ?? '').trim()
+        if (!q || q.length > 400) {
+          throw new Error('web.deep_extract requires "q": non-empty research query (max 400 chars)')
+        }
+        const maxPages = Math.min(Math.max(Number(input.maxPages || 3), 1), 3)
+        const maxCharsPerPage = Math.min(
+          Math.max(Number(input.maxCharsPerPage || 4000), 400),
+          12_000
+        )
+        const searchResults = await runDuckDuckGoSearch(q, 8)
+        const picked = []
+        const seenHosts = new Set()
+        for (const r of searchResults) {
+          if (picked.length >= maxPages) break
+          try {
+            const host = new URL(r.url).hostname.toLowerCase()
+            if (seenHosts.has(host)) continue
+            seenHosts.add(host)
+            picked.push(r)
+          } catch {
+            // ignore malformed url
+          }
+        }
+        const settled = await Promise.allSettled(
+          picked.map((r) => fetchReadableMarkdownPage(r.url, maxCharsPerPage, 8_000))
+        )
+        const extractedPages = settled.map((res, idx) =>
+          res.status === 'fulfilled'
+            ? { ...res.value, ok: true, searchTitle: picked[idx].title, snippet: picked[idx].snippet }
+            : {
+                ok: false,
+                url: picked[idx].url,
+                searchTitle: picked[idx].title,
+                snippet: picked[idx].snippet,
+                error: res.reason?.message || 'fetch failed',
+              }
+        )
+        return {
+          wholesaleNano,
+          output: buildDeepExtractOutput(q, searchResults, extractedPages),
+        }
+      }
+
       case 'chain.token_report': {
         const address = String(input.address ?? input.token ?? '').trim()
         if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
@@ -562,6 +804,21 @@ export class HouseUpstream {
         }
         const report = await fetchBaseTokenReport(address.toLowerCase())
         return { wholesaleNano, output: report }
+      }
+
+      case 'chain.alpha_scan': {
+        const rawAddress = String(input.address ?? input.token ?? '').trim()
+        const rawChain = String(input.chain || '').trim().toLowerCase()
+        const report = await fetchAlphaScanReport(rawAddress, rawChain)
+        return { wholesaleNano, output: report }
+      }
+
+      case 'image.generate': {
+        const imgRes = await this.executeImageGeneration(input)
+        return {
+          wholesaleNano: imgRes.wholesaleNano,
+          output: imgRes.responseObj,
+        }
       }
 
       case 'market.quote': {
@@ -765,6 +1022,104 @@ async function timedSource(name, fn) {
   }
 }
 
+async function runDuckDuckGoSearch(q, maxResults = 8) {
+  const res = await fetch('https://lite.duckduckgo.com/lite/', {
+    method: 'POST',
+    headers: {
+      'User-Agent': 'Switch402-Search/1.0 (+https://switch402.fly.dev)',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'text/html',
+    },
+    body: `q=${encodeURIComponent(q)}`,
+    signal: AbortSignal.timeout(12_000),
+  })
+  if (!res.ok) {
+    throw new Error(`Search upstream HTTP ${res.status}`)
+  }
+  const html = await res.text()
+  return parseDuckDuckGoLiteResults(html, maxResults)
+}
+
+async function fetchReadableMarkdownPage(rawUrl, maxChars = 16_000, timeoutMs = 12_000) {
+  let currentUrl = String(rawUrl || '')
+  let resp = null
+  for (let hop = 0; hop < 4; hop++) {
+    const safeUrl = await assertSafePublicUrl(currentUrl)
+    resp = await fetch(safeUrl.href, {
+      headers: {
+        'User-Agent': 'Switch402-Reader/1.0 (+https://switch402.fly.dev)',
+        Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
+      currentUrl = new URL(resp.headers.get('location'), safeUrl.href).href
+      continue
+    }
+    break
+  }
+
+  const chunks = []
+  let totalBytes = 0
+  if (resp.body) {
+    for await (const chunk of resp.body) {
+      totalBytes += chunk.length
+      if (totalBytes > MAX_VERIFY_BODY_BYTES) {
+        throw new Error(`Target response exceeded ${MAX_VERIFY_BODY_BYTES} byte Reader cap`)
+      }
+      chunks.push(chunk)
+    }
+  }
+  const rawText = Buffer.concat(chunks).toString('utf8')
+  const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+  const title = titleMatch ? decodeBasicEntities(titleMatch[1].replace(/\s+/g, ' ').trim()) : ''
+  const md = htmlToReadableMarkdown(rawText)
+  const truncated = md.length > maxChars
+  const markdown = truncated ? `${md.slice(0, maxChars)}\n\n[truncated]` : md
+
+  return {
+    url: currentUrl,
+    status: resp.status,
+    title,
+    markdown,
+    length: markdown.length,
+    truncated,
+    fetchedUtc: new Date().toISOString(),
+  }
+}
+
+/**
+ * Pure aggregator for `web.deep_extract` (offline-testable).
+ */
+export function buildDeepExtractOutput(query, searchResults = [], extractedPages = []) {
+  const succeeded = extractedPages.filter((p) => p && p.ok && p.markdown)
+  const totalChars = succeeded.reduce((sum, p) => sum + (p.markdown?.length || 0), 0)
+  const combinedMarkdown = succeeded
+    .map(
+      (p, i) =>
+        `## [${i + 1}] ${p.title || p.searchTitle || p.url}\nSource: ${p.url}\n\n${p.markdown}`
+    )
+    .join('\n\n---\n\n')
+
+  return {
+    query,
+    engine: 'duckduckgo-lite+reader',
+    searchResultCount: searchResults.length,
+    pagesRequested: extractedPages.length,
+    pagesExtracted: succeeded.length,
+    totalChars,
+    sources: extractedPages.map((p) => ({
+      url: p.url,
+      title: p.title || p.searchTitle || '',
+      ok: Boolean(p.ok),
+      ...(p.ok ? { status: p.status, length: p.length, truncated: Boolean(p.truncated) } : { error: p.error || 'failed' }),
+    })),
+    combinedMarkdown,
+    fetchedUtc: new Date().toISOString(),
+  }
+}
+
 /**
  * One-call Base token pre-trade report. Fans out to Base public RPC (batched
  * eth_getCode + eth_call name/symbol/decimals/totalSupply/owner), DexScreener
@@ -773,9 +1128,9 @@ async function timedSource(name, fn) {
  */
 export async function fetchBaseTokenReport(address) {
   const [rpc, dex, goplus] = await Promise.all([
-    timedSource('base_rpc', () => fetchBaseRpcTokenData(address)),
-    timedSource('dexscreener', () => fetchDexScreenerTokenData(address)),
-    timedSource('goplus', () => fetchGoPlusTokenSecurity(address)),
+    timedSource('base_rpc', () => fetchEvmRpcTokenData(address, BASE_RPC_URL, 'Base')),
+    timedSource('dexscreener', () => fetchDexScreenerTokenData(address, 'base')),
+    timedSource('goplus', () => fetchGoPlusTokenSecurity(address, BASE_CHAIN_ID)),
   ])
 
   if (!rpc.ok && !dex.ok && !goplus.ok) {
@@ -797,7 +1152,82 @@ export async function fetchBaseTokenReport(address) {
   })
 }
 
-async function fetchBaseRpcTokenData(address) {
+/**
+ * Multi-chain pre-trade alpha & security scan (`base`, `ethereum`, `arbitrum`, `bsc`, `solana`).
+ */
+export async function fetchAlphaScanReport(rawAddress, rawChain = '') {
+  const addr = String(rawAddress || '').trim()
+  const isEvmAddr = /^0x[0-9a-fA-F]{40}$/.test(addr)
+  const isSolAddr = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)
+
+  let chainKey = rawChain || (isSolAddr && !isEvmAddr ? 'solana' : 'base')
+  const cfg = ALPHA_SCAN_CHAINS[chainKey]
+  if (!cfg) {
+    throw new Error(
+      `Unsupported chain "${rawChain}". Supported: base, solana, ethereum, arbitrum, bsc`
+    )
+  }
+
+  if (cfg.name === 'solana') {
+    if (!isSolAddr) {
+      throw new Error('chain.alpha_scan on Solana requires a Base58 SPL mint address')
+    }
+    const [dex, goplus] = await Promise.all([
+      timedSource('dexscreener', () => fetchDexScreenerTokenData(addr, 'solana')),
+      timedSource('goplus_solana', () => fetchSolanaGoPlusSecurity(addr)),
+    ])
+    if (!dex.ok && !goplus.ok) {
+      throw new Error(`All Solana scan sources failed: ${dex.error}; ${goplus.error}`)
+    }
+    const secData = goplus.ok ? goplus.data : null
+    return buildAlphaScanReport({
+      chain: 'solana',
+      chainId: 'solana',
+      address: addr,
+      token: {
+        isContract: true,
+        name: secData?.tokenName || dex.data?.baseTokenName || null,
+        symbol: secData?.tokenSymbol || dex.data?.baseTokenSymbol || null,
+        decimals: null,
+      },
+      market: dex.ok ? dex.data : null,
+      security: secData,
+      sources: [
+        { name: dex.name, ok: dex.ok, ms: dex.ms, ...(dex.ok ? {} : { error: dex.error }) },
+        { name: goplus.name, ok: goplus.ok, ms: goplus.ms, ...(goplus.ok ? {} : { error: goplus.error }) },
+      ],
+    })
+  }
+
+  if (!isEvmAddr) {
+    throw new Error(`chain.alpha_scan on ${cfg.name} requires a 0x-prefixed 20-byte contract address`)
+  }
+  const evmAddr = addr.toLowerCase()
+  const [rpc, dex, goplus] = await Promise.all([
+    timedSource(`${cfg.name}_rpc`, () => fetchEvmRpcTokenData(evmAddr, cfg.rpcUrl, cfg.name)),
+    timedSource('dexscreener', () => fetchDexScreenerTokenData(evmAddr, cfg.dexChainId)),
+    timedSource('goplus', () => fetchGoPlusTokenSecurity(evmAddr, cfg.goplusId)),
+  ])
+  if (!rpc.ok && !dex.ok && !goplus.ok) {
+    throw new Error(`All ${cfg.name} scan sources failed: ${rpc.error}; ${dex.error}; ${goplus.error}`)
+  }
+
+  return buildAlphaScanReport({
+    chain: cfg.name,
+    chainId: cfg.chainId,
+    address: evmAddr,
+    token: rpc.ok ? rpc.data : null,
+    market: dex.ok ? dex.data : null,
+    security: goplus.ok ? goplus.data : null,
+    sources: [
+      { name: rpc.name, ok: rpc.ok, ms: rpc.ms, ...(rpc.ok ? {} : { error: rpc.error }) },
+      { name: dex.name, ok: dex.ok, ms: dex.ms, ...(dex.ok ? {} : { error: dex.error }) },
+      { name: goplus.name, ok: goplus.ok, ms: goplus.ms, ...(goplus.ok ? {} : { error: goplus.error }) },
+    ],
+  })
+}
+
+async function fetchEvmRpcTokenData(address, rpcUrl = BASE_RPC_URL, label = 'Base') {
   const batch = [
     { id: 1, method: 'eth_getCode', params: [address, 'latest'] },
     { id: 2, method: 'eth_call', params: [{ to: address, data: '0x06fdde03' }, 'latest'] }, // name()
@@ -807,13 +1237,13 @@ async function fetchBaseRpcTokenData(address) {
     { id: 6, method: 'eth_call', params: [{ to: address, data: '0x8da5cb5b' }, 'latest'] }, // owner()
   ].map((c) => ({ jsonrpc: '2.0', ...c }))
 
-  const res = await fetch(BASE_RPC_URL, {
+  const res = await fetch(rpcUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(batch),
     signal: AbortSignal.timeout(9_000),
   })
-  if (!res.ok) throw new Error(`Base RPC HTTP ${res.status}`)
+  if (!res.ok) throw new Error(`${label} RPC HTTP ${res.status}`)
   const arr = await res.json()
   const byId = new Map((Array.isArray(arr) ? arr : [arr]).map((r) => [r.id, r]))
   const ok = (id) => {
@@ -834,15 +1264,15 @@ async function fetchBaseRpcTokenData(address) {
   }
 }
 
-async function fetchDexScreenerTokenData(address) {
-  const res = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${address}`, {
+async function fetchDexScreenerTokenData(address, dexChainId = 'base') {
+  const res = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(address)}`, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(10_000),
   })
   if (!res.ok) throw new Error(`DexScreener HTTP ${res.status}`)
   const json = await res.json()
   const pairs = (json.pairs || [])
-    .filter((p) => p.chainId === 'base')
+    .filter((p) => p.chainId === dexChainId)
     .sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0))
 
   if (pairs.length === 0) {
@@ -860,19 +1290,34 @@ async function fetchDexScreenerTokenData(address) {
     },
     { buys: 0, sells: 0 }
   )
+  const txns1h = pairs.reduce(
+    (acc, p) => {
+      acc.buys += Number(p.txns?.h1?.buys || 0)
+      acc.sells += Number(p.txns?.h1?.sells || 0)
+      return acc
+    },
+    { buys: 0, sells: 0 }
+  )
 
   return {
     listed: true,
     pairCount: pairs.length,
     dexes: [...new Set(pairs.map((p) => p.dexId))],
+    baseTokenName: pairs[0].baseToken?.name || null,
+    baseTokenSymbol: pairs[0].baseToken?.symbol || null,
     priceUsd: pairs[0].priceUsd ? Number(pairs[0].priceUsd) : null,
     fdvUsd: pairs[0].fdv ? Number(pairs[0].fdv) : null,
+    priceChange: pairs[0].priceChange || null,
     liquidityUsd: Math.round(
       pairs.reduce((s, p) => s + Number(p.liquidity?.usd || 0), 0) * 100
+    ) / 100,
+    volume1hUsd: Math.round(
+      pairs.reduce((s, p) => s + Number(p.volume?.h1 || 0), 0) * 100
     ) / 100,
     volume24hUsd: Math.round(
       pairs.reduce((s, p) => s + Number(p.volume?.h24 || 0), 0) * 100
     ) / 100,
+    txns1h,
     txns24h,
     oldestPairAgeDays: Math.round(((Date.now() - oldestMs) / 86_400_000) * 10) / 10,
     topPairs: pairs.slice(0, 5).map((p) => ({
@@ -885,9 +1330,9 @@ async function fetchDexScreenerTokenData(address) {
   }
 }
 
-async function fetchGoPlusTokenSecurity(address) {
+async function fetchGoPlusTokenSecurity(address, chainId = BASE_CHAIN_ID) {
   const res = await fetch(
-    `https://api.gopluslabs.io/api/v1/token_security/${BASE_CHAIN_ID}?contract_addresses=${address}`,
+    `https://api.gopluslabs.io/api/v1/token_security/${chainId}?contract_addresses=${address}`,
     { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
   )
   if (!res.ok) throw new Error(`GoPlus HTTP ${res.status}`)
@@ -938,6 +1383,38 @@ async function fetchGoPlusTokenSecurity(address) {
   }
 }
 
+async function fetchSolanaGoPlusSecurity(address) {
+  const res = await fetch(
+    `https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses=${encodeURIComponent(address)}`,
+    { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
+  )
+  if (!res.ok) throw new Error(`GoPlus Solana HTTP ${res.status}`)
+  const json = await res.json()
+  const g = json?.result?.[address]
+  if (!g) return { scanned: false }
+
+  const active = (obj) => String(obj?.status ?? obj ?? '0') === '1'
+  const holderPcts = (Array.isArray(g.holders) ? g.holders : [])
+    .map((h) => Number(h.percent || 0))
+    .sort((a, b) => b - a)
+
+  return {
+    scanned: true,
+    tokenName: g.metadata?.name || null,
+    tokenSymbol: g.metadata?.symbol || null,
+    isMintable: active(g.mintable),
+    isFreezable: active(g.freezable),
+    isClosable: active(g.closable),
+    metadataMutable: active(g.metadata_mutable),
+    holderCount: g.holder_count ? Number(g.holder_count) : null,
+    top10HolderPct:
+      holderPcts.length > 0
+        ? Math.round(holderPcts.slice(0, 10).reduce((s, p) => s + p, 0) * 1000) / 1000
+        : null,
+    inDex: Array.isArray(g.dex) && g.dex.length > 0,
+  }
+}
+
 function strip0x(h) {
   return String(h || '').replace(/^0x/i, '')
 }
@@ -984,7 +1461,7 @@ function decodeAbiString(hex) {
  * Merge normalized source payloads + compute a 0-100 heuristic risk score.
  * Pure function (offline-testable).
  */
-export function buildTokenReport({ address, token, market, security, sources }) {
+export function buildTokenReport({ address, token, market, security, sources, chain = 'base', chainId = BASE_CHAIN_ID }) {
   const flags = []
   const addFlag = (code, points, detail) =>
     flags.push({
@@ -1014,14 +1491,17 @@ export function buildTokenReport({ address, token, market, security, sources }) 
   }
   if (security?.hiddenOwner) addFlag('hidden_owner', 15, 'Contract owner address is hidden')
   if (security?.canTakeBackOwnership) addFlag('ownership_recoverable', 15, 'Owner can reclaim renounced ownership')
-  if (security?.isMintable) addFlag('mintable_supply', 10, 'Supply can be inflated by owner')
+  if (security?.isMintable) addFlag('mintable_supply', chain === 'solana' ? 25 : 10, 'Supply mint authority active')
+  if (security?.isFreezable) addFlag('freeze_authority', 30, 'Solana freeze authority can lock token accounts')
+  if (security?.isClosable) addFlag('close_authority', 20, 'Token close authority active')
+  if (security?.metadataMutable) addFlag('mutable_metadata', 5, 'Token metadata is mutable')
   if (security?.isBlacklisted) addFlag('blacklist_function', 10, 'Contract can blacklist addresses')
   if (security?.transferPausable) addFlag('transfer_pausable', 10, 'Transfers can be paused by owner')
   if (security?.slippageModifiable) addFlag('tax_modifiable', 12, 'Buy/sell tax can be changed after launch')
   if (security?.isProxy) addFlag('proxy_contract', 5, 'Upgradeable proxy — logic can change')
-  if (security && security.isOpenSource === false) addFlag('closed_source', 10, 'Contract source not verified')
+  if (security && security.isOpenSource === false && chain !== 'solana') addFlag('closed_source', 10, 'Contract source not verified')
   if (market) {
-    if (market.listed === false) addFlag('no_dex_listing', 20, 'No Base DEX pairs found on DexScreener')
+    if (market.listed === false) addFlag('no_dex_listing', 20, `No ${chain} DEX pairs found on DexScreener`)
     else if ((market.liquidityUsd ?? 0) < 10_000) {
       addFlag('thin_liquidity', 15, `Total DEX liquidity only $${Math.round(market.liquidityUsd ?? 0)}`)
     } else if ((market.liquidityUsd ?? 0) < 50_000) {
@@ -1032,26 +1512,29 @@ export function buildTokenReport({ address, token, market, security, sources }) 
     if (security.top10HolderPct > 0.5) addFlag('concentrated_holders', 15, `Top-10 holders own ${Math.round(security.top10HolderPct * 100)}%`)
     else if (security.top10HolderPct > 0.3) addFlag('holder_concentration', 8, `Top-10 holders own ${Math.round(security.top10HolderPct * 100)}%`)
   }
-  if (security && !security.ownerAddress) {
+  if (security && chain !== 'solana' && !security.ownerAddress) {
     flags.push({ code: 'ownership_renounced', points: -5, severity: 'info', detail: 'Owner address is zero — ownership renounced' })
+  }
+  if (chain === 'solana' && security?.scanned && !security.isMintable && !security.isFreezable) {
+    flags.push({ code: 'authorities_revoked', points: -5, severity: 'info', detail: 'Solana mint & freeze authorities revoked' })
   }
 
   const riskScore = Math.max(0, Math.min(100, flags.reduce((s, f) => s + f.points, 0)))
   const riskLevel = riskScore >= 70 ? 'critical' : riskScore >= 40 ? 'high' : riskScore >= 20 ? 'medium' : 'low'
 
   return {
-    chain: 'base',
-    chainId: BASE_CHAIN_ID,
+    chain,
+    chainId,
     address,
     token: token
       ? {
           isContract: token.isContract,
-          bytecodeBytes: token.bytecodeBytes,
-          name: token.name,
-          symbol: token.symbol,
-          decimals: token.decimals,
-          totalSupplyRaw: token.totalSupplyRaw,
-          owner: token.owner,
+          bytecodeBytes: token.bytecodeBytes ?? null,
+          name: token.name || market?.baseTokenName || null,
+          symbol: token.symbol || market?.baseTokenSymbol || null,
+          decimals: token.decimals ?? null,
+          totalSupplyRaw: token.totalSupplyRaw ?? null,
+          owner: token.owner ?? null,
         }
       : null,
     market: market || null,
@@ -1061,6 +1544,87 @@ export function buildTokenReport({ address, token, market, security, sources }) 
     flags,
     sources,
     fetchedUtc: new Date().toISOString(),
+  }
+}
+
+/**
+ * Pure multi-chain alpha + safety intelligence synthesizer (`chain.alpha_scan`).
+ */
+export function buildAlphaScanReport({ chain = 'base', chainId = BASE_CHAIN_ID, address, token, market, security, sources = [] }) {
+  const baseReport = buildTokenReport({ chain, chainId, address, token, market, security, sources })
+  const safetyScore = Math.max(0, Math.min(100, 100 - baseReport.riskScore))
+
+  const liq = Number(market?.liquidityUsd || 0)
+  const vol24 = Number(market?.volume24hUsd || 0)
+  const buys24 = Number(market?.txns24h?.buys || 0)
+  const sells24 = Number(market?.txns24h?.sells || 0)
+  const turnover = liq > 0 ? vol24 / liq : 0
+  const buyRatio = buys24 + sells24 > 0 ? buys24 / (buys24 + sells24) : 0.5
+  const ageDays = Number(market?.oldestPairAgeDays || 0)
+
+  let momentumScore = 0
+  const greenFlags = []
+  if (liq >= 250_000) {
+    momentumScore += 30
+    greenFlags.push(`Deep DEX liquidity ($${Math.round(liq).toLocaleString()})`)
+  } else if (liq >= 50_000) {
+    momentumScore += 18
+    greenFlags.push(`Adequate DEX liquidity ($${Math.round(liq).toLocaleString()})`)
+  } else if (liq >= 10_000) {
+    momentumScore += 8
+  }
+
+  if (turnover >= 1.5) {
+    momentumScore += 28
+    greenFlags.push(`High 24h volume/liquidity turnover (${turnover.toFixed(2)}x)`)
+  } else if (turnover >= 0.4) {
+    momentumScore += 18
+  } else if (turnover > 0.05) {
+    momentumScore += 8
+  }
+
+  if (buys24 + sells24 >= 50 && buyRatio >= 0.53) {
+    momentumScore += 24
+    greenFlags.push(`Net buy flow (${Math.round(buyRatio * 100)}% of ${buys24 + sells24} txns)`)
+  } else if (buys24 + sells24 >= 10) {
+    momentumScore += 12
+  }
+
+  if (ageDays >= 7) {
+    momentumScore += 18
+    greenFlags.push(`Seasoned pair (${ageDays}d old)`)
+  } else if (ageDays >= 1) {
+    momentumScore += 8
+  }
+
+  momentumScore = Math.max(0, Math.min(100, momentumScore))
+  const redFlags = baseReport.flags.filter((f) => f.points > 0)
+  if (baseReport.flags.some((f) => f.points < 0)) {
+    for (const f of baseReport.flags.filter((x) => x.points < 0)) {
+      greenFlags.push(f.detail)
+    }
+  }
+
+  let alphaVerdict = 'SPECULATIVE'
+  if (baseReport.riskScore >= 40 || security?.isHoneypot || security?.cannotSellAll || token?.isContract === false) {
+    alphaVerdict = 'AVOID'
+  } else if (safetyScore >= 80 && momentumScore >= 60) {
+    alphaVerdict = 'HIGH_CONVICTION'
+  } else if (safetyScore >= 65 && momentumScore >= 30) {
+    alphaVerdict = 'TRADABLE'
+  }
+
+  const sym = baseReport.token?.symbol || address.slice(0, 8)
+  const summary = `${sym} on ${chain}: verdict=${alphaVerdict}, safety=${safetyScore}/100, momentum=${momentumScore}/100, liq=$${Math.round(liq)}`
+
+  return {
+    ...baseReport,
+    safetyScore,
+    momentumScore,
+    alphaVerdict,
+    redFlags,
+    greenFlags,
+    summary,
   }
 }
 

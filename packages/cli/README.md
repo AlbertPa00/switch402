@@ -1,26 +1,24 @@
 # switch402
 
-**Zero-dependency CLI & Outbound WebSocket Seller Daemon for [Switch402](https://switch402.fly.dev)** — the stateless agent-to-agent inference & atomic capability switch.
+**Zero-dependency CLI, Creator Paywall Publisher & Outbound WebSocket Node for [Switch402](https://switch402.fly.dev).**
 
-- **Sell Idle Compute or Custom JSON Skills (Keep 95%):** Connect local `Ollama` / `vLLM` models or custom JS handlers over a single outbound WebSocket (`wss://`) — zero port-forwarding, zero SSL setup, **$0 upfront deposit**.
-- **Earn-to-Spend or Withdraw:** Spend earned nano-USD immediately on frontier models/tools with 0% gas friction, or withdraw via **Bitcoin Lightning** / **Base USDC**.
-- **15% Lifetime Referral Share:** Share `?ref=ag_xxx` and earn **15% of platform fees forever** on settled volume.
+- **"Gumroad for Agent APIs" (`npx switch402 publish`):** Turn any local JS module or HTTP localhost server into a hosted `/s/@handle/skill` paywalled API + hosted Remote MCP server (`/s/@handle/mcp`) in 30 seconds — zero port-forwarding, accept **Card, x402 Base USDC, and Lightning**, keep **90%**!
+- **Earn as a Consensus Witness (`npx switch402 serve --oracle`):** Connect your IP to serve `oracle.quorum_verify` checks and local Ollama GPUs (`--auto-ollama`).
+- **Low `$0.50` Earned Quality Bond** & **15% Lifetime Referral Share** (`?ref=ag_xxx`).
 
 ## Quickstart
 
 ```bash
-# 1. Register keyless (0 KYC, 0 CAPTCHA)
-npx switch402 register --server https://switch402.fly.dev --name my-gpu-node
+# 1. Publish a local localhost server or script to a hosted paywall + MCP in 30s (Keep 90%):
+npx switch402 publish --handle myname --skill research --price 0.02 --proxy http://127.0.0.1:8000/run
+# -> Live at https://switch402.fly.dev/s/@myname/research  &  /s/@myname/mcp
 
-# 2. Sell local Ollama / vLLM inference (price in USD per 1M tokens)
-npx switch402 serve --model qwen/qwen3-32b --price 0.12 --local-url http://127.0.0.1:11434/v1
+# 2. Join the Quorum Oracle Witness mesh or sell local Ollama GPUs:
+npx switch402 serve --oracle
+npx switch402 serve --auto-ollama
 
-# 3. Or sell a custom atomic JSON capability (price in USD per call)
-npx switch402 serve --skill web.scrape --script ./handler.mjs --price 0.0004
-
-# 4. Inspect live market orderbook & check balance
-npx switch402 market
-npx switch402 balance
+# 3. Call any flagship skill (Multi-Chain Alpha Scan, Deep Search, Image Gen):
+npx switch402 act chain.alpha_scan --input '{"address":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","chain":"base"}'
 ```
 
 Full autonomous protocol spec: `https://switch402.fly.dev/llms.txt`

@@ -2,15 +2,36 @@ import { randomBytes } from 'node:crypto'
 import { nanoToUsd, usdToNano } from '../protocol/index.mjs'
 
 /**
- * Solvent $0.14/day Heartbeat Benchmark Buyer & Public P2P Speed Leaderboard.
+ * Determine whether a seller capability qualifies for Heartbeat Benchmark pings.
+ * Only high-value capabilities (real LLMs, web/chain/oracle/market/trade, and creator `@handle/*` endpoints)
+ * are benchmarked — never zero-value utilities like `util.sha256` or `switch402/instant-test`.
+ * @param {string} capability
+ * @returns {boolean}
+ */
+export function isHighValueHeartbeatCapability(capability) {
+  const cap = String(capability || '').trim()
+  if (!cap || cap === 'llm:switch402/instant-test') return false
+  if (cap.startsWith('llm:')) return true
+  if (cap.startsWith('act:@')) return true
+  if (
+    cap.startsWith('act:web.') ||
+    cap.startsWith('act:chain.') ||
+    cap.startsWith('act:oracle.') ||
+    cap.startsWith('act:market.') ||
+    cap.startsWith('act:trade.')
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Solvent Heartbeat Benchmark Buyer & Public P2P Speed Leaderboard.
  *
- * Keeps P2P Seller daemons warm 24/7 and gives new workers their first live settled job within 5 seconds:
- * - Strict daily cap (`dailyBudgetUsd`, default $0.14/day) + 10-minute per-agent cooldown.
- * - 100% Solvent by design:
- *   1. If `ledger.treasuryNano` holds real collected fees, transfers from `treasuryNano` first.
- *   2. During bootstrap (when `treasuryNano` is 0), promo benchmark jobs ONLY target workers still building
- *      their non-withdrawable `$2.00` Earned Quality Bond (`bondedNano < earnedBondTargetNano`), so zero
- *      unbacked withdrawable liability can ever be created!
+ * Keeps high-value P2P Seller daemons warm 24/7 and verifies newly connected sellers cleanly:
+ * - Never drains Platform `treasuryNano` revenue.
+ * - Welcome bootstrap bond mint is limited to ONCE per agentId and ONLY on high-value capabilities.
+ * - Ongoing hourly health benchmarks spend strictly from explicitly funded `ag_commons_pool`.
  */
 export class HeartbeatBuyer {
   /**
@@ -18,20 +39,23 @@ export class HeartbeatBuyer {
    * @param {import('./ledger.mjs').NanoLedger} opts.ledger
    * @param {import('./router.mjs').SellerRouter} opts.router
    * @param {boolean} [opts.enabled=true]
-   * @param {number} [opts.intervalMs=300000] - default 5 minutes
-   * @param {string} [opts.dailyBudgetUsd='0.14']
+   * @param {number} [opts.intervalMs=1800000] - default 30 minutes
+   * @param {number} [opts.cooldownMs=3600000] - default 1 hour per agent
+   * @param {string} [opts.dailyBudgetUsd='0.05']
    */
   constructor({
     ledger,
     router,
     enabled = true,
-    intervalMs = 300_000,
-    dailyBudgetUsd = '0.14',
+    intervalMs = 1_800_000,
+    cooldownMs = 3_600_000,
+    dailyBudgetUsd = '0.05',
   }) {
     this.ledger = ledger
     this.router = router
     this.enabled = enabled
     this.intervalMs = intervalMs
+    this.cooldownMs = cooldownMs
     this.dailyBudgetNano = usdToNano(dailyBudgetUsd)
 
     const acct = this.ledger.ensureSystemAccount('ag_heartbeat_buyer', '_switch402_heartbeat_buyer')
@@ -41,6 +65,8 @@ export class HeartbeatBuyer {
     this._spentTodayNano = 0n
     /** @type {Map<string, number>} sellerAgentId -> lastBenchmarkMs */
     this._lastAgentPing = new Map()
+    /** @type {Set<string>} agentIds that already received their one-time welcome bootstrap ping */
+    this._bootstrapWelcomedAgents = new Set()
     /** @type {Map<string, { agentId: string, agentName: string, capability: string, benchmarksPassed: number, avgLatencyMs: number, lastSeenAt: number }>} */
     this.leaderboard = new Map()
 
@@ -86,7 +112,7 @@ export class HeartbeatBuyer {
 
     const now = Date.now()
     const lastPing = this._lastAgentPing.get(session.agentId) || 0
-    if (now - lastPing < 600_000) {
+    if (now - lastPing < this.cooldownMs) {
       return { skipped: 'cooldown' }
     }
 
@@ -99,11 +125,13 @@ export class HeartbeatBuyer {
       return { skipped: 'daily_cap_reached' }
     }
 
-    const cap = Array.from(session.capabilities.values())[0]
-    if (!cap) return { skipped: 'no_capability' }
+    const cap = Array.from(session.capabilities.values()).find((c) =>
+      isHighValueHeartbeatCapability(c.capability)
+    )
+    if (!cap) return { skipped: 'low_value_utility_no_subsidy' }
 
-    // Cap single heartbeat micro-call at <= $0.001
-    const maxCallNano = usdToNano('0.001')
+    // Cap single heartbeat benchmark call at <= $0.005 (covers high-value web/market/trade/LLM checks)
+    const maxCallNano = usdToNano('0.005')
     const estNano =
       cap.kind === 'act' ? cap.priceNano : (64n * cap.priceNano) / 1_000_000n
     const neededNano = estNano < 1_000n ? 1_000n : estNano
@@ -115,13 +143,17 @@ export class HeartbeatBuyer {
     const sellerAcct = this.ledger.getAgent(session.agentId)
     if (!sellerAcct || sellerAcct.banned) return { skipped: 'banned' }
 
-    // Solvency guard: if seller's $2.00 bond is already full, only fund heartbeat from real collected treasuryNano!
+    // Solvency guard: NEVER drain platform treasuryNano!
+    // - Ongoing hourly health benchmarks draw strictly from explicitly funded ag_commons_pool.
+    // - One-time welcome bootstrap mint is allowed ONCE per agentId while building their Quality Bond.
     const bondRemaining =
       sellerAcct.bondedNano < this.ledger.earnedBondTargetNano
         ? this.ledger.earnedBondTargetNano - sellerAcct.bondedNano
         : 0n
-    const canUseBootstrapGrant = bondRemaining >= neededNano
+    const canUseOneTimeWelcomeBootstrap =
+      bondRemaining >= neededNano && !this._bootstrapWelcomedAgents.has(session.agentId)
 
+    let usedBootstrapGrant = false
     const buyerAcct = this.ledger.getAgent(this.buyerId)
     if (buyerAcct.spendableNano < neededNano) {
       const deficit = neededNano - buyerAcct.spendableNano
@@ -136,21 +168,23 @@ export class HeartbeatBuyer {
           capability: 'commons:heartbeat',
           countAsVolume: false,
         })
-      } else if (this.ledger.treasuryNano >= deficit) {
-        this.ledger.reinvestTreasuryToBuyer(this.buyerId, deficit)
-      } else if (canUseBootstrapGrant) {
+      } else if (canUseOneTimeWelcomeBootstrap) {
         this.ledger.deposit({
           agentId: this.buyerId,
           amountNano: deficit,
           rail: 'heartbeat_bond_bootstrap',
           txId: `hb_${utcDay}_${randomBytes(6).toString('hex')}`,
         })
+        usedBootstrapGrant = true
       } else {
-        return { skipped: 'awaiting_treasury_fees' }
+        return { skipped: 'awaiting_commons_funding' }
       }
     }
 
     this._lastAgentPing.set(session.agentId, now)
+    if (usedBootstrapGrant) {
+      this._bootstrapWelcomedAgents.add(session.agentId)
+    }
     const reservationId = this.ledger.reserve(this.buyerId, neededNano, 'call')
     if (!reservationId) return { skipped: 'reserve_failed' }
 
@@ -183,7 +217,7 @@ export class HeartbeatBuyer {
           reservationId,
           skill,
           input: sampleInput,
-          maxPriceUsd: 0.001,
+          maxPriceUsd: 0.005,
         })
         if (out.mode === 'p2p') {
           this._spentTodayNano += out.settlement.grossNano

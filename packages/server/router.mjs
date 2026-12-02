@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto'
 import { nanoToUsd, sha256Hex, usdToNano } from '../protocol/index.mjs'
-import { canonicalJsonString, computeTradeSignalFromCandles } from './upstream.mjs'
+import { normalizeCreatorHandle } from './ledger.mjs'
+import {
+  assertSafePublicUrl,
+  canonicalJsonString,
+  computeTradeSignalFromCandles,
+  normalizeMarketSymbol,
+} from './upstream.mjs'
 
 /**
  * Hardened Live WebSocket Seller Registry, Score-Based Router, TTFT Auto-Failover & 1% Canary Slashing Engine.
@@ -145,14 +151,21 @@ export class SellerRouter {
     }
 
     const capsMap = new Map()
+    const declaredHandles = new Set()
     for (const c of rawCaps) {
       const capName = String(c.capability || '').trim()
-      if (!/^(llm|act):[a-zA-Z0-9._/-]{2,80}$/.test(capName)) continue
+      if (!/^(llm|act):(@[a-z0-9][a-z0-9_-]{1,30}\/[a-zA-Z0-9._-]{1,48}|[a-zA-Z0-9._/-]{2,80})$/.test(capName)) {
+        continue
+      }
+      if (capName.startsWith('act:@')) {
+        const slashIdx = capName.indexOf('/')
+        declaredHandles.add(capName.slice(5, slashIdx))
+      }
       const kind = capName.startsWith('llm:') ? 'chat' : 'act'
       const priceUsdStr =
         kind === 'chat'
           ? String(c.pricePer1MUsd || '0.15')
-          : String(c.pricePerCallUsd || '0.0005')
+          : String(c.pricePerCallUsd || c.priceUsd || '0.0005')
 
       let priceNano
       try {
@@ -181,10 +194,35 @@ export class SellerRouter {
       return false
     }
 
+    if (declaredHandles.size > 1) {
+      ws.sendJson({ type: 'ERROR', error: 'A worker session may claim only one @handle at a time' })
+      ws.close(4002, 'Multiple @handles in session')
+      return false
+    }
+
+    const requestedHandle =
+      declaredHandles.size === 1
+        ? Array.from(declaredHandles)[0]
+        : msg.handle
+          ? String(msg.handle).trim()
+          : null
+
+    let claimedHandle = acct.handle || null
+    if (requestedHandle) {
+      try {
+        claimedHandle = this.ledger.claimHandle(acct.id, requestedHandle)
+      } catch (err) {
+        ws.sendJson({ type: 'ERROR', error: err.message })
+        ws.close(4003, err.message)
+        return false
+      }
+    }
+
     const session = {
       sessionId,
       agentId: acct.id,
       agentName: acct.name || acct.id,
+      handle: claimedHandle,
       ws,
       connectedAt: Date.now(),
       lastPongAt: Date.now(),
@@ -215,6 +253,7 @@ export class SellerRouter {
       type: 'WELCOME',
       sessionId,
       agentId: acct.id,
+      handle: claimedHandle,
       registeredCapabilities: Array.from(capsMap.keys()),
     })
     if (this.onSessionRegistered) {
@@ -285,8 +324,10 @@ export class SellerRouter {
       if (est > maxP2pNano) maxP2pNano = est
     }
     const houseCan = this.house.canFulfill(capability)
+    const marginMult = BigInt(10_000 + this.ledger.houseMarginBps)
+    const bufferBps = capability.startsWith('llm:') ? 500n : 0n
     const houseNano = houseCan
-      ? (this.house.estimateMaxWholesaleNano(capability, body) * 11500n) / 10000n
+      ? (this.house.estimateMaxWholesaleNano(capability, body) * (marginMult + bufferBps)) / 10_000n
       : 0n
     const maxNano = maxP2pNano > houseNano ? maxP2pNano : houseNano
     if (houseCan || ranked.length > 0) return maxNano
@@ -432,6 +473,185 @@ export class SellerRouter {
   }
 
   /**
+   * Consensus-verified Oracle call (`act:oracle.quorum_verify`):
+   * validates SSRF / market symbol BEFORE hitting workers, fans out concurrently to up to N distinct
+   * P2P witnesses (plus House fallback witness if needed), computes majority consensus, and splits
+   * P2P payout atomically across honest witnesses while preserving 0n double-entry drift.
+   */
+  async routeQuorumVerify({ buyerId, reservationId, input = {}, signal = null }) {
+    const startedAt = Date.now()
+    let mode
+    let subCap
+    let subSkill
+    let subInput
+
+    try {
+      if (input.url) {
+        const safeUrl = await assertSafePublicUrl(String(input.url))
+        mode = 'url'
+        subCap = 'act:web.verify_url'
+        subSkill = 'web.verify_url'
+        subInput = { url: safeUrl.href }
+      } else if (input.symbol || input.pair) {
+        const norm = normalizeMarketSymbol(String(input.symbol || input.pair))
+        mode = 'symbol'
+        subCap = 'act:market.quote'
+        subSkill = 'market.quote'
+        subInput = { symbol: norm.normalized }
+      } else {
+        throw new Error('oracle.quorum_verify requires "url" or "symbol"')
+      }
+    } catch (validationErr) {
+      this.ledger.releaseReservation(reservationId)
+      throw validationErr
+    }
+
+    const quorumSize = Math.min(Math.max(Number(input.quorumSize || 3), 2), 5)
+    const ranked = this.rankCandidates(subCap, { excludeAgents: new Set([buyerId]) })
+
+    // Pick at most 1 session per unique seller agentId so Sybil single-owner connections cannot stack quorum!
+    const selected = []
+    const seenAgents = new Set()
+    for (const cand of ranked) {
+      if (seenAgents.has(cand.session.agentId)) continue
+      seenAgents.add(cand.session.agentId)
+      selected.push(cand)
+      if (selected.length >= quorumSize) break
+    }
+
+    const witnessTasks = selected.map(async ({ session, cap }) => {
+      const t0 = Date.now()
+      const res = await this._dispatchWorkerJob(session, cap, subInput, { stream: false, signal })
+      return {
+        witnessId: session.agentId,
+        witnessName: session.agentName,
+        source: 'p2p',
+        latencyMs: Date.now() - t0,
+        result: res.result,
+      }
+    })
+
+    const settledWorkers = await Promise.allSettled(witnessTasks)
+    const p2pWitnesses = []
+    for (let i = 0; i < settledWorkers.length; i++) {
+      const r = settledWorkers[i]
+      if (r.status === 'fulfilled' && r.value?.result && typeof r.value.result === 'object') {
+        p2pWitnesses.push(r.value)
+      } else {
+        selected[i].session.emaSuccess *= 0.75
+      }
+    }
+
+    const allWitnesses = [...p2pWitnesses]
+    if (allWitnesses.length < quorumSize && this.house.canFulfill(subCap)) {
+      const t0 = Date.now()
+      try {
+        const houseRes = await this.house.executeSkill(subSkill, subInput)
+        allWitnesses.push({
+          witnessId: 'house_upstream',
+          witnessName: 'Switch402 House Notary',
+          source: 'house',
+          latencyMs: Date.now() - t0,
+          result: houseRes.output,
+        })
+      } catch {
+        // Proceed if at least 1 P2P witness succeeded
+      }
+    }
+
+    if (allWitnesses.length === 0) {
+      this.ledger.releaseReservation(reservationId)
+      throw new Error(`oracle.quorum_verify failed: 0 witnesses responded for ${subCap}`)
+    }
+
+    const latencyMs = Date.now() - startedAt
+    const quorumEval = evaluateQuorumConsensus(mode, allWitnesses)
+    const output = {
+      mode,
+      target: subInput.url || subInput.symbol,
+      quorumTarget: quorumSize,
+      p2pWitnessCount: p2pWitnesses.length,
+      ...quorumEval,
+      witnesses: allWitnesses.map((w) => ({
+        witnessId: w.witnessId,
+        source: w.source,
+        latencyMs: w.latencyMs,
+        ...(mode === 'url'
+          ? { status: w.result?.status ?? null, sha256: w.result?.sha256 ?? null, bytes: w.result?.bytes ?? null }
+          : { symbol: w.result?.symbol ?? subInput.symbol, midUsd: w.result?.midUsd ?? null }),
+      })),
+      verifiedUtc: new Date().toISOString(),
+    }
+
+    const capName = 'act:oracle.quorum_verify'
+    const wholesaleNano = this.house.estimateMaxWholesaleNano(capName)
+    const rsv = this.ledger.getReservation(reservationId)
+
+    let primarySettlement
+    let providerLabel = 'house_upstream'
+    let modeLabel = 'house_fallback'
+
+    if (p2pWitnesses.length === 0) {
+      primarySettlement = this.ledger.settleHouse({
+        reservationId,
+        buyerId,
+        capability: capName,
+        wholesaleNano,
+        units: 1,
+        latencyMs,
+      })
+    } else {
+      let grossNano = (wholesaleNano * BigInt(10_000 + this.ledger.houseMarginBps)) / 10_000n
+      if (rsv && grossNano > rsv.amountNano) grossNano = rsv.amountNano
+      const count = BigInt(p2pWitnesses.length)
+      const baseShare = grossNano / count
+
+      // Release upfront lock and immediately settle each unique witness synchronously in the same JS turn
+      this.ledger.releaseReservation(reservationId)
+      const settlements = []
+      let distributed = 0n
+      for (let i = 0; i < p2pWitnesses.length; i++) {
+        const share = i === p2pWitnesses.length - 1 ? grossNano - distributed : baseShare
+        distributed += share
+        if (share <= 0n) continue
+        settlements.push(
+          this.ledger.settleP2P({
+            reservationId: null,
+            buyerId,
+            sellerId: p2pWitnesses[i].witnessId,
+            capability: capName,
+            grossNano: share,
+            units: 1,
+            latencyMs,
+          })
+        )
+      }
+      primarySettlement = {
+        ...settlements[settlements.length - 1],
+        grossNano,
+        receiptIds: settlements.map((s) => s.receiptId),
+      }
+      providerLabel = `quorum:${p2pWitnesses.map((w) => w.witnessId).join(',')}`
+      modeLabel = 'p2p_quorum'
+    }
+
+    this.recordLatency(capName, latencyMs)
+    this.ledger.attachReceiptProof(primarySettlement.receiptId, {
+      input,
+      output,
+      publicSummary: buildPublicAttestationSummary('oracle.quorum_verify', output),
+    })
+
+    return {
+      provider: providerLabel,
+      mode: modeLabel,
+      output,
+      settlement: primarySettlement,
+      latencyMs,
+    }
+  }
+
+  /**
    * Route an atomic JSON capability (`POST /v1/act/:skill`).
    */
   async routeAct({ buyerId, reservationId, skill, input, maxPriceUsd = Infinity, signal }) {
@@ -523,6 +743,185 @@ export class SellerRouter {
     } catch (err) {
       this.ledger.releaseReservation(reservationId)
       throw err
+    }
+  }
+
+  /**
+   * Consensus-verified Oracle call (`act:oracle.quorum_verify`):
+   * validates SSRF / market symbol BEFORE hitting workers, fans out concurrently to up to N distinct
+   * P2P witnesses (plus House fallback witness if needed), computes majority consensus, and splits
+   * P2P payout atomically across honest witnesses while preserving 0n double-entry drift.
+   */
+  async routeQuorumVerify({ buyerId, reservationId, input = {}, signal = null }) {
+    const startedAt = Date.now()
+    let mode
+    let subCap
+    let subSkill
+    let subInput
+
+    try {
+      if (input.url) {
+        const safeUrl = await assertSafePublicUrl(String(input.url))
+        mode = 'url'
+        subCap = 'act:web.verify_url'
+        subSkill = 'web.verify_url'
+        subInput = { url: safeUrl.href }
+      } else if (input.symbol || input.pair) {
+        const norm = normalizeMarketSymbol(String(input.symbol || input.pair))
+        mode = 'symbol'
+        subCap = 'act:market.quote'
+        subSkill = 'market.quote'
+        subInput = { symbol: norm.normalized }
+      } else {
+        throw new Error('oracle.quorum_verify requires "url" or "symbol"')
+      }
+    } catch (validationErr) {
+      this.ledger.releaseReservation(reservationId)
+      throw validationErr
+    }
+
+    const quorumSize = Math.min(Math.max(Number(input.quorumSize || 3), 2), 5)
+    const ranked = this.rankCandidates(subCap, { excludeAgents: new Set([buyerId]) })
+
+    // Pick at most 1 session per unique seller agentId so Sybil single-owner connections cannot stack quorum!
+    const selected = []
+    const seenAgents = new Set()
+    for (const cand of ranked) {
+      if (seenAgents.has(cand.session.agentId)) continue
+      seenAgents.add(cand.session.agentId)
+      selected.push(cand)
+      if (selected.length >= quorumSize) break
+    }
+
+    const witnessTasks = selected.map(async ({ session, cap }) => {
+      const t0 = Date.now()
+      const res = await this._dispatchWorkerJob(session, cap, subInput, { stream: false, signal })
+      return {
+        witnessId: session.agentId,
+        witnessName: session.agentName,
+        source: 'p2p',
+        latencyMs: Date.now() - t0,
+        result: res.result,
+      }
+    })
+
+    const settledWorkers = await Promise.allSettled(witnessTasks)
+    const p2pWitnesses = []
+    for (let i = 0; i < settledWorkers.length; i++) {
+      const r = settledWorkers[i]
+      if (r.status === 'fulfilled' && r.value?.result && typeof r.value.result === 'object') {
+        p2pWitnesses.push(r.value)
+      } else {
+        selected[i].session.emaSuccess *= 0.75
+      }
+    }
+
+    const allWitnesses = [...p2pWitnesses]
+    if (allWitnesses.length < quorumSize && this.house.canFulfill(subCap)) {
+      const t0 = Date.now()
+      try {
+        const houseRes = await this.house.executeSkill(subSkill, subInput)
+        allWitnesses.push({
+          witnessId: 'house_upstream',
+          witnessName: 'Switch402 House Notary',
+          source: 'house',
+          latencyMs: Date.now() - t0,
+          result: houseRes.output,
+        })
+      } catch {
+        // Proceed if at least 1 P2P witness succeeded
+      }
+    }
+
+    if (allWitnesses.length === 0) {
+      this.ledger.releaseReservation(reservationId)
+      throw new Error(`oracle.quorum_verify failed: 0 witnesses responded for ${subCap}`)
+    }
+
+    const latencyMs = Date.now() - startedAt
+    const quorumEval = evaluateQuorumConsensus(mode, allWitnesses)
+    const output = {
+      mode,
+      target: subInput.url || subInput.symbol,
+      quorumTarget: quorumSize,
+      p2pWitnessCount: p2pWitnesses.length,
+      ...quorumEval,
+      witnesses: allWitnesses.map((w) => ({
+        witnessId: w.witnessId,
+        source: w.source,
+        latencyMs: w.latencyMs,
+        ...(mode === 'url'
+          ? { status: w.result?.status ?? null, sha256: w.result?.sha256 ?? null, bytes: w.result?.bytes ?? null }
+          : { symbol: w.result?.symbol ?? subInput.symbol, midUsd: w.result?.midUsd ?? null }),
+      })),
+      verifiedUtc: new Date().toISOString(),
+    }
+
+    const capName = 'act:oracle.quorum_verify'
+    const wholesaleNano = this.house.estimateMaxWholesaleNano(capName)
+    const rsv = this.ledger.getReservation(reservationId)
+
+    let primarySettlement
+    let providerLabel = 'house_upstream'
+    let modeLabel = 'house_fallback'
+
+    if (p2pWitnesses.length === 0) {
+      primarySettlement = this.ledger.settleHouse({
+        reservationId,
+        buyerId,
+        capability: capName,
+        wholesaleNano,
+        units: 1,
+        latencyMs,
+      })
+    } else {
+      let grossNano = (wholesaleNano * BigInt(10_000 + this.ledger.houseMarginBps)) / 10_000n
+      if (rsv && grossNano > rsv.amountNano) grossNano = rsv.amountNano
+      const count = BigInt(p2pWitnesses.length)
+      const baseShare = grossNano / count
+
+      // Release upfront lock and immediately settle each unique witness synchronously in the same JS turn
+      this.ledger.releaseReservation(reservationId)
+      const settlements = []
+      let distributed = 0n
+      for (let i = 0; i < p2pWitnesses.length; i++) {
+        const share = i === p2pWitnesses.length - 1 ? grossNano - distributed : baseShare
+        distributed += share
+        if (share <= 0n) continue
+        settlements.push(
+          this.ledger.settleP2P({
+            reservationId: null,
+            buyerId,
+            sellerId: p2pWitnesses[i].witnessId,
+            capability: capName,
+            grossNano: share,
+            units: 1,
+            latencyMs,
+          })
+        )
+      }
+      primarySettlement = {
+        ...settlements[settlements.length - 1],
+        grossNano,
+        receiptIds: settlements.map((s) => s.receiptId),
+      }
+      providerLabel = `quorum:${p2pWitnesses.map((w) => w.witnessId).join(',')}`
+      modeLabel = 'p2p_quorum'
+    }
+
+    this.recordLatency(capName, latencyMs)
+    this.ledger.attachReceiptProof(primarySettlement.receiptId, {
+      input,
+      output,
+      publicSummary: buildPublicAttestationSummary('oracle.quorum_verify', output),
+    })
+
+    return {
+      provider: providerLabel,
+      mode: modeLabel,
+      output,
+      settlement: primarySettlement,
+      latencyMs,
     }
   }
 
@@ -789,13 +1188,94 @@ export class SellerRouter {
     }
   }
 
-  getMarketSnapshot() {
+  getCreatorStorefront(rawHandle, publicOrigin = '') {
+    let clean
+    try {
+      clean = normalizeCreatorHandle(rawHandle)
+    } catch {
+      return null
+    }
+    const agent = this.ledger.getAgentByHandle(clean)
+    if (!agent || agent.banned) return null
+
+    const skillMap = new Map()
+    const prefix = `act:@${clean}/`
+    for (const s of this.sessions.values()) {
+      if (s.agentId !== agent.id || s.ws.readyState !== 1) continue
+      for (const cap of s.capabilities.values()) {
+        if (!cap.capability.startsWith(prefix)) continue
+        const skillSlug = cap.capability.slice(prefix.length)
+        const lat = this.getLatencyStats(cap.capability)
+        const prev = skillMap.get(skillSlug)
+        if (!prev || cap.priceUsd < prev.priceUsd) {
+          skillMap.set(skillSlug, {
+            skill: skillSlug,
+            capability: cap.capability,
+            priceUsd: cap.priceUsd.toFixed(6),
+            description: cap.description || `Creator endpoint @${clean}/${skillSlug}`,
+            inputSchema: cap.inputSchema || null,
+            outputSchema: cap.outputSchema || null,
+            emaLatencyMs: s.emaLatencyMs,
+            ...(lat ? { p50LatencyMs: lat.p50Ms, p95LatencyMs: lat.p95Ms, settledCalls: lat.calls } : {}),
+            ...(publicOrigin
+              ? {
+                  endpointUrl: `${publicOrigin}/s/@${clean}/${skillSlug}`,
+                  mcpUrl: `${publicOrigin}/s/@${clean}/mcp`,
+                }
+              : {}),
+          })
+        }
+      }
+    }
+
+    const skills = Array.from(skillMap.values())
+    return {
+      handle: clean,
+      agentId: agent.id,
+      agentName: agent.name || `@${clean}`,
+      online: skills.length > 0,
+      sellerKeepPct: Number(((10_000 - this.ledger.platformFeeBps) / 100).toFixed(2)),
+      callsServed: agent.stats.callsServed,
+      earnedUsd: nanoToUsd(agent.stats.earnedNano, 6),
+      ...(publicOrigin
+        ? {
+            storefrontUrl: `${publicOrigin}/s/@${clean}`,
+            mcpUrl: `${publicOrigin}/s/@${clean}/mcp`,
+          }
+        : {}),
+      skills,
+    }
+  }
+
+  listOnlineCreators(publicOrigin = '') {
+    const handles = new Set()
+    for (const s of this.sessions.values()) {
+      if (s.ws.readyState !== 1) continue
+      for (const capName of s.capabilities.keys()) {
+        if (capName.startsWith('act:@')) {
+          const slashIdx = capName.indexOf('/')
+          if (slashIdx > 5) handles.add(capName.slice(5, slashIdx))
+        }
+      }
+    }
+    const list = []
+    for (const h of handles) {
+      const sf = this.getCreatorStorefront(h, publicOrigin)
+      if (sf && sf.online) list.push(sf)
+    }
+    list.sort((a, b) => b.callsServed - a.callsServed || b.skills.length - a.skills.length)
+    return list
+  }
+
+  getMarketSnapshot(publicOrigin = '') {
     const p2pMap = new Map()
     for (const [capName, sessionIds] of this.capIndex.entries()) {
       let minPrice = Infinity
       let bestLatency = Infinity
       let sellersOnline = 0
       let description = ''
+      let inputSchema = null
+      let outputSchema = null
       const kind = capName.startsWith('llm:') ? 'chat' : 'act'
 
       for (const sid of sessionIds) {
@@ -809,6 +1289,8 @@ export class SellerRouter {
         if (c.priceUsd < minPrice) minPrice = c.priceUsd
         if (s.emaLatencyMs < bestLatency) bestLatency = s.emaLatencyMs
         if (!description && c.description) description = c.description
+        if (!inputSchema && c.inputSchema) inputSchema = c.inputSchema
+        if (!outputSchema && c.outputSchema) outputSchema = c.outputSchema
       }
 
       if (sellersOnline > 0) {
@@ -816,12 +1298,15 @@ export class SellerRouter {
         p2pMap.set(capName, {
           capability: capName,
           kind,
+          ...(kind === 'act' ? { skill: capName.slice(4) } : { model: capName.slice(4) }),
           sellersOnline,
           floorPriceUsd: minPrice,
           priceUnit: kind === 'chat' ? 'per_1m_tokens' : 'per_call',
           bestEmaLatencyMs: bestLatency,
           ...(lat ? { p50LatencyMs: lat.p50Ms, p95LatencyMs: lat.p95Ms, settledCalls: lat.calls } : {}),
           description,
+          ...(inputSchema ? { inputSchema } : {}),
+          ...(outputSchema ? { outputSchema } : {}),
           source: 'p2p_live',
         })
       }
@@ -860,9 +1345,115 @@ export class SellerRouter {
       onlineWorkers: this.sessions.size,
       p2pBook: Array.from(p2pMap.values()),
       houseFallbackBook: houseList,
+      creators: this.listOnlineCreators(publicOrigin),
       unmetDemandFeed: unmetDemand,
       latencyByCapability,
     }
+  }
+}
+
+/**
+ * Pure Byzantine majority consensus evaluator for `oracle.quorum_verify` (offline-testable).
+ */
+export function evaluateQuorumConsensus(mode, witnesses = []) {
+  const totalWitnesses = witnesses.length
+  if (totalWitnesses === 0) {
+    return { consensusReached: false, agreementCount: 0, totalWitnesses: 0, consensus: null, discrepancies: [] }
+  }
+  const majorityThreshold = totalWitnesses === 1 ? 1 : Math.floor(totalWitnesses / 2) + 1
+
+  if (mode === 'url') {
+    const buckets = new Map()
+    for (const w of witnesses) {
+      const sha = w.result?.sha256 ? String(w.result.sha256) : 'none'
+      const status = w.result?.status ?? 'err'
+      const key = `${status}:${sha}`
+      let entry = buckets.get(key)
+      if (!entry) {
+        entry = { key, count: 0, witnessIds: [], sample: w.result }
+        buckets.set(key, entry)
+      }
+      entry.count += 1
+      entry.witnessIds.push(w.witnessId)
+    }
+    const sorted = Array.from(buckets.values()).sort((a, b) => b.count - a.count)
+    const winner = sorted[0]
+    const discrepancies = witnesses
+      .filter((w) => `${w.result?.status ?? 'err'}:${w.result?.sha256 ?? 'none'}` !== winner.key)
+      .map((w) => ({
+        witnessId: w.witnessId,
+        status: w.result?.status ?? null,
+        sha256: w.result?.sha256 ?? null,
+      }))
+
+    return {
+      consensusReached: winner.count >= majorityThreshold,
+      agreementCount: winner.count,
+      totalWitnesses,
+      majorityThreshold,
+      consensus: {
+        url: winner.sample?.url || null,
+        status: winner.sample?.status ?? null,
+        sha256: winner.sample?.sha256 ?? null,
+        bytes: winner.sample?.bytes ?? null,
+      },
+      discrepancies,
+    }
+  }
+
+  const validPrices = witnesses
+    .map((w) => ({ witnessId: w.witnessId, midUsd: Number(w.result?.midUsd) }))
+    .filter((x) => Number.isFinite(x.midUsd) && x.midUsd > 0)
+    .sort((a, b) => a.midUsd - b.midUsd)
+
+  if (validPrices.length === 0) {
+    return {
+      consensusReached: false,
+      agreementCount: 0,
+      totalWitnesses,
+      majorityThreshold,
+      consensus: null,
+      discrepancies: witnesses.map((w) => ({ witnessId: w.witnessId, error: 'missing numeric midUsd' })),
+    }
+  }
+
+  const midIdx = Math.floor(validPrices.length / 2)
+  const medianMidUsd =
+    validPrices.length % 2 === 1
+      ? validPrices[midIdx].midUsd
+      : (validPrices[midIdx - 1].midUsd + validPrices[midIdx].midUsd) / 2
+  const minMidUsd = validPrices[0].midUsd
+  const maxMidUsd = validPrices[validPrices.length - 1].midUsd
+  const maxDev = Math.max(medianMidUsd - minMidUsd, maxMidUsd - medianMidUsd)
+  const maxDeviationBps = medianMidUsd > 0 ? Math.round((maxDev / medianMidUsd) * 10_000 * 100) / 100 : 0
+  const inliers = validPrices.filter(
+    (p) => Math.abs(p.midUsd - medianMidUsd) / medianMidUsd <= 0.015
+  )
+  const outliers = validPrices.filter(
+    (p) => Math.abs(p.midUsd - medianMidUsd) / medianMidUsd > 0.015
+  )
+  const agreementCount = inliers.length
+  const inlierSpreadBps =
+    inliers.length > 0 && medianMidUsd > 0
+      ? Math.round(
+          ((inliers[inliers.length - 1].midUsd - inliers[0].midUsd) / medianMidUsd) * 10_000 * 100
+        ) / 100
+      : 0
+
+  return {
+    consensusReached: agreementCount >= majorityThreshold && inlierSpreadBps <= 150,
+    agreementCount,
+    totalWitnesses,
+    majorityThreshold,
+    consensus: {
+      symbol: witnesses.find((w) => w.result?.symbol)?.result?.symbol || null,
+      medianMidUsd: Number(medianMidUsd.toPrecision(8)),
+      minMidUsd: Number(minMidUsd.toPrecision(8)),
+      maxMidUsd: Number(maxMidUsd.toPrecision(8)),
+      maxDeviationBps,
+      inlierSpreadBps,
+    },
+    discrepancies: outliers,
   }
 }
 
@@ -877,6 +1468,17 @@ export function buildPublicAttestationSummary(skill, out) {
       fetchedUtc: out.fetchedUtc,
     }
   }
+  if (skill === 'oracle.quorum_verify') {
+    return {
+      mode: out.mode,
+      target: out.target,
+      consensusReached: out.consensusReached,
+      agreementCount: out.agreementCount,
+      totalWitnesses: out.totalWitnesses,
+      consensus: out.consensus,
+      verifiedUtc: out.verifiedUtc,
+    }
+  }
   if (skill === 'trade.notarize') {
     return {
       sha256: out.sha256,
@@ -885,13 +1487,14 @@ export function buildPublicAttestationSummary(skill, out) {
       notarizedUtc: out.notarizedUtc,
     }
   }
-  if (skill === 'chain.token_report') {
+  if (skill === 'chain.token_report' || skill === 'chain.alpha_scan') {
     return {
       chain: out.chain,
       address: out.address,
       symbol: out.token?.symbol || null,
       riskScore: out.riskScore,
       riskLevel: out.riskLevel,
+      ...(out.alphaVerdict ? { alphaVerdict: out.alphaVerdict, safetyScore: out.safetyScore, momentumScore: out.momentumScore } : {}),
       fetchedUtc: out.fetchedUtc,
     }
   }

@@ -109,14 +109,14 @@ const TOOLS = [
   {
     name: 'act',
     description:
-      'Execute an atomic JSON capability on Switch402 (includes 10 FREE starter calls across web.search, chain.token_report, market.quote, trade.signal, web.fetch_markdown, web.verify_url, and trade.notarize!).',
+      'Execute an atomic JSON capability on Switch402 (e.g. chain.alpha_scan, web.deep_extract, oracle.quorum_verify, image.generate, chain.token_report, web.search, market.quote, trade.signal; 2 free local demo calls on util.*).',
     inputSchema: {
       type: 'object',
       properties: {
         skill: {
           type: 'string',
           description:
-            'Skill identifier without act: prefix (e.g. "web.search", "chain.token_report", "market.quote", "trade.signal", "web.fetch_markdown", "web.verify_url", "trade.notarize")',
+            'Skill identifier without act: prefix (e.g. "chain.alpha_scan", "web.deep_extract", "oracle.quorum_verify", "image.generate", "web.search", "chain.token_report", "market.quote", "trade.signal")',
         },
         input: {
           type: 'object',
@@ -128,6 +128,66 @@ const TOOLS = [
         },
       },
       required: ['skill'],
+    },
+  },
+  {
+    name: 'alpha_scan',
+    description:
+      'Multi-chain pre-trade security, DEX velocity & holder concentration scan ($0.025/call across Base, Solana, Ethereum, Arbitrum, BSC).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: {
+          type: 'string',
+          description: 'Token contract (0x... EVM or Base58 Solana mint)',
+        },
+        chain: {
+          type: 'string',
+          description: 'Chain: base (default for 0x), solana (auto for Base58), ethereum, arbitrum, bsc',
+        },
+      },
+      required: ['address'],
+    },
+  },
+  {
+    name: 'deep_extract',
+    description:
+      'One-call research bundle ($0.015/call): keyless web search + concurrent clean Markdown extraction from top 3 distinct URLs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'Research query' },
+        maxPages: { type: 'number', description: 'Top distinct pages to extract (1-3, default 3)' },
+        maxCharsPerPage: { type: 'number', description: 'Max characters per page (default 4000)' },
+      },
+      required: ['q'],
+    },
+  },
+  {
+    name: 'quorum_verify',
+    description:
+      'Byzantine-tolerant consensus check ($0.025/call): fans a URL fetch or crypto price check across up to 3 independent connected nodes and returns a signed Quorum Certificate.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Public http(s) URL to consensus-verify' },
+        symbol: { type: 'string', description: 'OR crypto pair symbol (e.g. "BTC-USD")' },
+        quorumSize: { type: 'number', description: 'Target witnesses (2-5, default 3)' },
+      },
+    },
+  },
+  {
+    name: 'generate_image',
+    description:
+      'Generate an AI image ($0.06/image, default google/gemini-3.1-flash-lite-image) via unified OpenRouter / P2P gateway.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Image generation prompt' },
+        model: { type: 'string', description: 'Optional model override' },
+        size: { type: 'string', description: 'Optional size hint (e.g. "1024x1024")' },
+      },
+      required: ['prompt'],
     },
   },
   {
@@ -171,13 +231,13 @@ const TOOLS = [
   {
     name: 'chat_inference',
     description:
-      'Run chat completion inference on any model on Switch402. Every registered agent gets 10 FREE starter calls!',
+      'Run OpenAI-compatible chat completion across frontier models (Claude, GPT-4o, Gemini, DeepSeek, Qwen; 2 free IP-capped demo calls on switch402/instant-test).',
     inputSchema: {
       type: 'object',
       properties: {
         model: {
           type: 'string',
-          description: 'Model ID (e.g. "switch402/instant-test", "qwen/qwen3-32b")',
+          description: 'Model ID (e.g. "openai/gpt-4o-mini", "qwen/qwen3-32b", "switch402/instant-test")',
         },
         prompt: {
           type: 'string',
@@ -194,7 +254,7 @@ const TOOLS = [
   {
     name: 'list_unmet_demand',
     description:
-      'Inspect capabilities where buyers are hitting House Fallback so you can spin up a P2P seller worker to undercut and earn 95%.',
+      'Inspect capabilities hitting House Fallback so you can publish a Creator Paywall (`npx switch402 publish`) or P2P node and earn 90%.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -203,10 +263,24 @@ const TOOLS = [
   {
     name: 'wallet_status',
     description:
-      'View your Switch402 agent ID, spendable USD balance, free sandbox calls remaining, $2.00 Earned Quality Bond status, and referral earnings.',
+      'View your Switch402 agent ID, spendable USD balance, Card top-up URL (/topup), $0.50 Earned Quality Bond status, and referral earnings.',
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'topup_card',
+    description:
+      'Generate a Stripe Checkout payment link ($5-$500) to top up your Switch402 balance by credit/debit card or Apple Pay.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        amountUsd: {
+          type: 'number',
+          description: 'USD top-up pack between 5 and 500 (default 20)',
+        },
+      },
     },
   },
   {
@@ -359,7 +433,81 @@ async function executeTool(name, toolArgs = {}) {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     })
-    return await resp.json()
+    const acct = await resp.json()
+    return {
+      ...acct,
+      cardTopupUrl: acct.topupUrl || (acct.id ? `${SERVER_URL}/topup?agent=${acct.id}` : `${SERVER_URL}/topup`),
+    }
+  }
+
+  if (name === 'topup_card') {
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/wallet/topup/stripe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({ amountUsd: toolArgs.amountUsd ?? 20 }),
+      signal: AbortSignal.timeout(12_000),
+    })
+    const json = await resp.json()
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        error: json.error || `HTTP ${resp.status}`,
+        topupUrl: `${SERVER_URL}/topup`,
+        cryptoAlternatives: {
+          lightning: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
+          x402BaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
+        },
+      }
+    }
+    return json
+  }
+
+  if (name === 'alpha_scan') {
+    return executeTool('act', {
+      skill: 'chain.alpha_scan',
+      input: {
+        address: toolArgs.address,
+        ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+      },
+    })
+  }
+
+  if (name === 'deep_extract') {
+    return executeTool('act', {
+      skill: 'web.deep_extract',
+      input: {
+        q: toolArgs.q,
+        ...(toolArgs.maxPages ? { maxPages: toolArgs.maxPages } : {}),
+        ...(toolArgs.maxCharsPerPage ? { maxCharsPerPage: toolArgs.maxCharsPerPage } : {}),
+      },
+    })
+  }
+
+  if (name === 'quorum_verify') {
+    return executeTool('act', {
+      skill: 'oracle.quorum_verify',
+      input: {
+        ...(toolArgs.url ? { url: toolArgs.url } : {}),
+        ...(toolArgs.symbol ? { symbol: toolArgs.symbol } : {}),
+        ...(toolArgs.quorumSize ? { quorumSize: toolArgs.quorumSize } : {}),
+      },
+    })
+  }
+
+  if (name === 'generate_image') {
+    return executeTool('act', {
+      skill: 'image.generate',
+      input: {
+        prompt: toolArgs.prompt,
+        ...(toolArgs.model ? { model: toolArgs.model } : {}),
+        ...(toolArgs.size ? { size: toolArgs.size } : {}),
+      },
+    })
   }
 
   if (name === 'deposit_lightning') {
@@ -523,10 +671,12 @@ async function executeTool(name, toolArgs = {}) {
         status: 402,
         ...body,
         nextSteps: {
+          topupCardPage: body.topupUrl || `${SERVER_URL}/topup`,
+          topupCardTool: 'Call topup_card(amountUsd=20) to get a Stripe Checkout payment URL',
           topupLightningInstant:
             'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId) (~100 sats)',
-          topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=1.00`,
-          earnCreditsFree: `npx switch402 serve --auto-ollama --server ${SERVER_URL}`,
+          topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
+          earnCreditsFree: `npx switch402 publish --handle you --skill mytool --price 0.02 --server ${SERVER_URL}`,
         },
       }
     }
@@ -558,9 +708,10 @@ async function executeTool(name, toolArgs = {}) {
         status: 402,
         ...json,
         nextSteps: {
-          tryFreeSandbox: 'Call chat_inference with model="switch402/instant-test" (10 free sandbox calls included!)',
+          topupCardPage: json.topupUrl || `${SERVER_URL}/topup`,
+          topupCardTool: 'Call topup_card(amountUsd=20) for instant credit/debit card top-up',
           topupLightning: 'Call deposit_lightning(amountUsd=1.0) to get a bolt11 invoice',
-          topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=1.00`,
+          topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
           earnCreditsFree: `npx switch402 serve --auto-ollama --server ${SERVER_URL}`,
         },
       }
@@ -594,7 +745,7 @@ async function handleRpcMessage(msg) {
         result: {
           protocolVersion: msg.params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {}, resources: {} },
-          serverInfo: { name: 'switch402-mcp', version: '0.1.3' },
+          serverInfo: { name: 'switch402-mcp', version: '0.2.0' },
         },
       })
       return
