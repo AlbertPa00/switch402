@@ -1474,7 +1474,11 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
 })
 
 test('11. Phase 1 unit economics: 10%/25%/$0.50 defaults, Sybil IP sandbox block, flagship gating & zero treasury drain from Heartbeat', async () => {
-  const app = createSwitchServer({ heartbeatEnabled: false, heartbeatCooldownMs: 0 })
+  const app = createSwitchServer({
+    heartbeatEnabled: false,
+    heartbeatCooldownMs: 0,
+    maxSandboxCallsPerIpPerDay: 2,
+  })
   const { url } = await app.listen(0)
 
   try {

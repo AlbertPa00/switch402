@@ -18,9 +18,10 @@ primary_region = "iad"
   PLATFORM_FEE_BPS = "1000"
   HOUSE_MARGIN_BPS = "2500"
   EARNED_BOND_USD = "0.50"
-  SANDBOX_FREE_CALLS = "2"
-  MAX_SANDBOX_PER_IP_DAY = "2"
-  MAX_REG_PER_IP_HOUR = "5"
+  SANDBOX_FREE_CALLS = "5"
+  MAX_SANDBOX_PER_IP_DAY = "25"
+  MAX_REG_PER_IP_HOUR = "60"
+  MAX_STRIPE_PER_IP_HOUR = "100"
 
 [mounts]
   source = "switch402_data"

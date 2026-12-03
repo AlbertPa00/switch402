@@ -93,15 +93,18 @@ export function createSwitchServer(opts = {}) {
   /** @type {Map<string, number[]>} clientIp -> registration timestamps in last hour */
   const regRateLimits = new Map()
   const maxRegistrationsPerIpPerHour = Number(
-    opts.maxRegistrationsPerIpPerHour ?? process.env.MAX_REG_PER_IP_HOUR ?? 5
+    opts.maxRegistrationsPerIpPerHour ?? process.env.MAX_REG_PER_IP_HOUR ?? 60
   )
   /** @type {Map<string, number[]>} clientIp -> sandbox call timestamps in last 24h */
   const sandboxIpUsage = new Map()
   const maxSandboxCallsPerIpPerDay = Number(
-    opts.maxSandboxCallsPerIpPerDay ?? process.env.MAX_SANDBOX_PER_IP_DAY ?? 2
+    opts.maxSandboxCallsPerIpPerDay ?? process.env.MAX_SANDBOX_PER_IP_DAY ?? 25
   )
   /** @type {Map<string, number[]>} clientIp -> stripe session creation timestamps in last hour */
   const stripeRateLimits = new Map()
+  const maxStripeCheckoutsPerIpPerHour = Number(
+    opts.maxStripeCheckoutsPerIpPerHour ?? process.env.MAX_STRIPE_PER_IP_HOUR ?? 100
+  )
 
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res, {
@@ -116,6 +119,7 @@ export function createSwitchServer(opts = {}) {
       sandboxIpUsage,
       maxSandboxCallsPerIpPerDay,
       stripeRateLimits,
+      maxStripeCheckoutsPerIpPerHour,
       publicOrigin,
     }).catch((err) => {
       if (!res.headersSent) {
@@ -178,7 +182,9 @@ async function handleHttpRequest(req, res, ctx) {
     commons,
     regRateLimits,
     maxRegistrationsPerIpPerHour,
+    maxSandboxCallsPerIpPerDay,
     stripeRateLimits,
+    maxStripeCheckoutsPerIpPerHour,
   } = ctx
   const origin = payments.publicOrigin
   const url = new URL(req.url || '/', origin)
@@ -260,6 +266,7 @@ async function handleHttpRequest(req, res, ctx) {
         platformFeeBps: ledger.platformFeeBps,
         earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
         defaultSandboxCalls: ledger.defaultSandboxCalls,
+        maxSandboxCallsPerIpPerDay,
         stripeConfigured: payments.isStripeConfigured(),
       })
     )
@@ -486,7 +493,7 @@ async function handleHttpRequest(req, res, ctx) {
   if (method === 'POST' && pathname === '/v1/wallet/topup/stripe') {
     const now = Date.now()
     const recent = (stripeRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
-    if (recent.length >= 20) {
+    if (recent.length >= (maxStripeCheckoutsPerIpPerHour || 100)) {
       sendJson(res, 429, { error: 'Too many checkout requests from this IP (try again later)' })
       return
     }
@@ -2203,7 +2210,7 @@ async function handleRemoteMcp(req, res, ctx) {
         if (regRateLimits) {
           const now = Date.now()
           const recent = (regRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
-          if (recent.length >= (maxRegistrationsPerIpPerHour || 5)) {
+          if (recent.length >= (maxRegistrationsPerIpPerHour || 60)) {
             return okResult({ error: 'Registration rate limit exceeded for this IP (try again later)' })
           }
           recent.push(now)

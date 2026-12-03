@@ -102,7 +102,7 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
     workerWebSocketUrl: `${origin.replace(/^http/, 'ws')}/ws/worker`,
     sandbox: {
       freeCallsOnRegister: freeCalls,
-      ipDailyLimit: freeCalls,
+      ipDailyLimit: opts.maxSandboxCallsPerIpPerDay ?? freeCalls,
       model: 'switch402/instant-test',
       includesZeroCostLocalSkillsOnly: true,
     },
