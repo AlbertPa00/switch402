@@ -61,6 +61,12 @@ function fmtUsd(n) {
   return '$' + v.toFixed(2)
 }
 
+function fmtFlag(flag) {
+  if (!flag || typeof flag !== 'object') return String(flag ?? '')
+  const label = flag.detail || flag.code || flag.message || 'risk signal'
+  return flag.severity ? `${String(flag.severity).toUpperCase()}: ${label}` : String(label)
+}
+
 export function renderTokenPageHtml(origin, chain, address, report, scanError) {
   const canonical = `${origin}/token/${encodeURIComponent(chain)}/${encodeURIComponent(address)}`
   const sym = report?.token?.symbol || report?.token?.name || null
@@ -103,8 +109,8 @@ export function renderTokenPageHtml(origin, chain, address, report, scanError) {
         <div class="stat"><div class="v">${fmtUsd(vol)}</div><div class="l">Volume 24h</div></div>
         <div class="stat"><div class="v">${buys + sells || '—'}</div><div class="l">Txns 24h (${buys}B/${sells}S)</div></div>
       </div>
-      ${green.length ? `<h2>Green flags</h2><div>${green.map((f) => `<span class="flag ok">${esc(String(f))}</span>`).join('')}</div>` : ''}
-      ${red.length ? `<h2>Risk flags</h2><div>${red.map((f) => `<span class="flag bad">${esc(String(f))}</span>`).join('')}</div>` : ''}
+      ${green.length ? `<h2>Green flags</h2><div>${green.map((f) => `<span class="flag ok">${esc(fmtFlag(f))}</span>`).join('')}</div>` : ''}
+      ${red.length ? `<h2>Risk flags</h2><div>${red.map((f) => `<span class="flag bad">${esc(fmtFlag(f))}</span>`).join('')}</div>` : ''}
       ${riskScore != null ? `<div class="muted" style="margin-top:10px">Composite risk score: ${riskScore}/100 (higher = riskier). Data: DEX market feeds + contract security intel, cached briefly.</div>` : ''}
     </div>
     <div class="card">
@@ -151,8 +157,14 @@ export function renderArbLeaderboardHtml(origin, scan, scanError) {
         .join('')}</tbody></table>`
     : '<div class="muted">None detected in the current scan window.</div>'
 
-  const edge = (r) => `<span style="color:var(--green);font-weight:700">${Number(r.edgePct ?? r.netEdgePct ?? 0).toFixed(2)}%</span>`
-  const q = (r) => esc(String(r.question || r.title || '—')).slice(0, 90)
+  const edge = (r) => {
+    let pct = Number(r.edgePct ?? r.netEdgePct)
+    if (!Number.isFinite(pct) && Number.isFinite(Number(r.crossVenueEdgeBps))) pct = Number(r.crossVenueEdgeBps) / 100
+    if (!Number.isFinite(pct) && Number.isFinite(Number(r.spreadBps))) pct = Number(r.spreadBps) / 100
+    if (!Number.isFinite(pct)) pct = 0
+    return `<span style="color:var(--green);font-weight:700">${pct.toFixed(2)}%</span>`
+  }
+  const q = (r) => esc(String(r.question || r.title || r.polymarketQuestion || r.eventTitle || '—')).slice(0, 90)
 
   let inner
   if (scanError || !scan) {
@@ -167,7 +179,7 @@ export function renderArbLeaderboardHtml(origin, scan, scanError) {
       <h1>Prediction-market <span>arb radar</span></h1>
       <div class="muted">Scanned ${scan.scannedPolymarketEvents || 0} Polymarket + ${scan.scannedKalshiEvents || 0} Kalshi events · updated ${esc(String(scan.fetchedUtc || '').replace('T', ' ').slice(0, 19))} UTC · auto-refresh 5 min</div>
       <h2>Cross-venue mispricings (Polymarket vs Kalshi)</h2>
-      ${rowHtml(cross, [['Market', q], ['Edge', edge], ['Detail', (r) => esc(String(r.detail || r.summary || `${r.venueA || ''} vs ${r.venueB || ''}`)).slice(0, 80)]])}
+      ${rowHtml(cross, [['Market', q], ['Edge', edge], ['Detail', (r) => esc(String(r.detail || r.summary || `PM ${r.polymarketYesProb ?? '—'} vs Kalshi ${r.kalshiYesMid ?? '—'} · buy ${r.buyLowerVenue || 'lower venue'}`)).slice(0, 80)]])}
       <h2>Dutch-book underrounds (multi-outcome)</h2>
       ${rowHtml(multi, [['Event', q], ['Venue', (r) => esc(String(r.venue || ''))], ['Edge', edge]])}
       <h2>Wide spreads (market-making edge)</h2>
@@ -248,7 +260,7 @@ const DOCS_PAGES = {
     body: (origin) => `<h1>Agents that can't <span>drain the wallet</span></h1>
       <div class="muted">Autonomous frameworks loop. Loops hit runaway costs. Switch406 scoped sub-keys (<span class="mono">ag_sub_*</span>) enforce hard spend ceilings at the router — not in the agent's prompt, where it can be talked out of them.</div>
       <h2>Create a firewalled key</h2>
-      <pre>curl -X POST ${origin}/v1/agents/subkeys -H "Authorization: Bearer $AGENT_KEY" -H "Content-Type: application/json" -d '{"dailyCapUsd":0.50,"monthlyCapUsd":5,"allow":["act:web.*"]}'</pre>
+      <pre>curl -X POST ${origin}/v1/agents/me/subkeys -H "Authorization: Bearer $AGENT_KEY" -H "Content-Type: application/json" -d '{"label":"cron-bot","maxPerCallUsd":"0.05","maxDailyUsd":"0.50","allowedCapabilities":["act:web.*"]}'</pre>
       <h2>What the router enforces</h2>
       <div class="muted">Hard daily/monthly USDC ceilings · per-capability allow/deny globs · per-call price ceilings · instant revocation · full audit ledger per sub-key. Works with CrewAI, ElizaOS, LangChain or raw fetch — anything that can hold a bearer token. MCP users: the same primitive is exposed as the <span class="mono">create_subkey</span> tool in <span class="mono">npx switch402-mcp</span>.</div>`,
   },

@@ -61,6 +61,24 @@ ${origin}
   POST ${origin}/v1/act/trade.signal          {"symbol": "ETH-USD", "interval": "5m"}
   POST ${origin}/v1/act/web.verify_url        {"url": "https://example.com"}
 
+## 1B. High-Margin Agent Infrastructure APIs
+- Notarized Intelligence Cache (approximately 50% off, typically <5ms after first paid scan):
+  POST ${origin}/v1/fast/chain.alpha_scan      {"address":"0x...","chain":"base"}
+  POST ${origin}/v1/fast/predict.arb_scan      {"q":"fed","limit":10}
+  Or call /v1/act/<skill> with header X-Max-Age-Sec: 60. Cache hits include outputSha256 + sourceReceiptId.
+- Keyless x402 Stream Pass (1 Base USDC tx -> many zero-latency Bearer calls):
+  POST ${origin}/v1/sessions/x402?amountUsd=0.25   (send PAYMENT-SIGNATURE; response returns sessionKey + X-Switch402-Session-Key)
+- Wallet-Scoped Encrypted KV + Atomic CAS Locks:
+  PUT ${origin}/v1/kv/swarm/cursor       {"value":{"cursor":42},"ttlSeconds":86400}       # $0.0010/write
+  PUT ${origin}/v1/kv/swarm/cursor?ifMatchVersion=1 {"value":{"cursor":43}}                # compare-and-swap mutex
+  GET ${origin}/v1/kv/swarm/cursor                                                     # $0.0002/read
+- Signal-Gated Batch Scanner (1..25 parallel items; nonmatches pay only $0.001 screening):
+  POST ${origin}/v1/batch {"items":[{"skill":"chain.alpha_scan","input":{"address":"0x...","chain":"base"}}],"onlyFullChargeWhere":"safetyScore >= 70"}
+- Paid Watchtower SLA Badges + Intent Priority:
+  POST ${origin}/v1/watchtower {"kind":"endpoint","targetUrl":"https://api.example.com/x402"}
+  Embeds: /badge/x402.svg?url=https://api.example.com/x402 · /badge/agent/<agentId>.svg · /badge/token/<chain>/<address>.svg
+- Composable creator pipelines: npx switch402 publish ... --dependencies predict.arb_scan — the server executes upstream Switch406 skills as separately receipted ledger hops and injects them into the creator payload as _switch406Dependencies.
+
 ## 2. Three Ways to Pay (Card, x402 Base USDC, or Bitcoin Lightning)
 - Register Keyless (0 KYC, includes ${freeCalls} local demo calls on switch402/instant-test & util.*):
   POST ${origin}/v1/agents/register  {"name": "my-agent"}
@@ -172,7 +190,49 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
     },
   }
 
+  const paidJsonPost = (operationId, summary) => ({
+    post: {
+      operationId,
+      summary,
+      'x-payment-info': { protocols: ['x402', 'bearer_balance'], network: 'eip155:8453', asset: 'USDC' },
+      requestBody: { required: false, content: { 'application/json': { schema: { type: 'object' } } } },
+      responses: { 200: { description: 'Success JSON with Ed25519 receipt metadata' }, 402: { description: 'Payment Required' } },
+    },
+  })
+
   const paths = {
+    '/v1/sessions/x402': paidJsonPost('createX402StreamSession', 'Keyless x402 stream pass: one USDC payment mints an ag_sub_* session key'),
+    '/v1/fast/{skill}': paidJsonPost('fastNotarizedAct', '50%-off notarized cache execution for eligible intelligence skills'),
+    '/v1/batch': paidJsonPost('signalGatedBatch', 'Parallel signal-gated batch scan; nonmatching items pay only the screening fee'),
+    '/v1/kv/{namespace}/{key}': {
+      get: {
+        operationId: 'kvGet',
+        summary: 'Read wallet-scoped encrypted KV state ($0.0002)',
+        'x-payment-info': { protocols: ['bearer_balance'] },
+        responses: { 200: { description: 'Signed KV record' }, 402: { description: 'Payment Required' } },
+      },
+      put: {
+        operationId: 'kvPut',
+        summary: 'Write wallet-scoped encrypted KV state or CAS lock ($0.0010)',
+        'x-payment-info': { protocols: ['bearer_balance'] },
+        responses: { 200: { description: 'Signed KV record' }, 409: { description: 'CAS version mismatch' }, 402: { description: 'Payment Required' } },
+      },
+    },
+    '/v1/watchtower': {
+      post: {
+        operationId: 'watchtowerCreate',
+        summary: 'Create a paid autonomous SLA probe monitor',
+        responses: { 201: { description: 'Monitor created and initial probe settled' } },
+      },
+      get: {
+        operationId: 'watchtowerList',
+        summary: 'List caller watchtower monitors',
+        responses: { 200: { description: 'Monitor list' } },
+      },
+    },
+    '/badge/x402.svg': {
+      get: { operationId: 'x402Badge', security: [], summary: 'Embeddable x402 endpoint monitoring SVG badge', responses: { 200: { description: 'SVG badge' } } },
+    },
     '/': {
       get: {
         operationId: 'rootStatus',
@@ -1044,6 +1104,8 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
       </div>
       <div class="links">
         <a href="/scan" class="tool-btn">Free Token &amp; Arb Scan</a>
+        <a href="/arb" class="tool-btn">Live Arb Radar</a>
+        <a href="/docs/polymarket-arbitrage-api" class="tool-btn">API Docs</a>
         <a href="/x402-tester" class="tool-btn">Free x402 Tester</a>
         <a href="/paywall" class="tool-btn">Bot Paywall Builder</a>
         <a href="/topup" class="cta-btn">Top Up Credits</a>
@@ -1056,6 +1118,19 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     <div class="trust-bar">
       <div><strong class="green">0 Results = $0 Charged (Auto-Refund Guarantee)</strong> · Paid x402 calls never pay for empty search/extract failures.</div>
       <div class="mono" style="font-size:0.82rem;color:var(--amber)">Refer devs &amp; bots → Earn 15% of fees forever</div>
+    </div>
+
+    <div class="card" style="border-color:rgba(74,222,128,0.35)">
+      <div class="card-hdr">
+        <h2>1-Click Live Fire Test — Latency + Ed25519 Attestation</h2>
+        <button class="copy-btn" type="button" id="liveRunBtn">Run Live Scan</button>
+      </div>
+      <div class="muted">Runs the free cached production preview path in your browser, measures real round-trip latency, and verifies that every intelligence artifact carries a Switch406 Ed25519 attestation.</div>
+      <pre id="liveRunOut" style="min-height:82px">Click “Run Live Scan” — no signup, no key, no payment.</pre>
+      <div class="ref-row" style="margin-top:10px">
+        <a class="cta-btn" href="/topup?amount=0.25" style="text-decoration:none">$0.25 Gasless Wallet Top-Up → Get Session Key</a>
+        <span class="muted" style="font-size:0.82rem">Agents can also mint one keylessly: <code>POST /v1/sessions/x402?amountUsd=0.25</code></span>
+      </div>
     </div>
 
     <div class="stats">
@@ -1104,7 +1179,7 @@ model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
         <input id="refAgentId" placeholder="Enter your Agent ID (e.g. ag_1234abcd5678)" />
         <button class="copy-btn" type="button" id="copyRefBtn">Copy Referral Registration URL</button>
       </div>
-      <pre id="refPreview" style="margin-top:10px">${esc(origin)}/v1/agents/register?ref=YOUR_AGENT_ID</pre>
+      <pre id="refPreview" style="margin-top:10px">curl -X POST ${esc(origin)}/v1/agents/register?ref=YOUR_AGENT_ID -H "Content-Type: application/json" -d '{"name":"my-agent"}'</pre>
     </div>
 
     <div class="card">
@@ -1158,13 +1233,39 @@ model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
     const copyRefBtn = document.getElementById('copyRefBtn');
     const updateRef = () => {
       const id = (refIn.value || '').trim() || 'YOUR_AGENT_ID';
-      refPre.textContent = '${esc(origin)}/v1/agents/register?ref=' + encodeURIComponent(id);
+      refPre.textContent = "curl -X POST ${esc(origin)}/v1/agents/register?ref=" + encodeURIComponent(id) + " -H \\\"Content-Type: application/json\\\" -d '{\\\"name\\\":\\\"my-agent\\\"}'";
     };
     refIn.addEventListener('input', updateRef);
     copyRefBtn.addEventListener('click', () => {
       if (navigator.clipboard) navigator.clipboard.writeText(refPre.textContent || '');
       copyRefBtn.textContent = 'Copied!';
       setTimeout(() => { copyRefBtn.textContent = 'Copy Referral Registration URL'; }, 1200);
+    });
+    const liveRunBtn = document.getElementById('liveRunBtn');
+    const liveRunOut = document.getElementById('liveRunOut');
+    liveRunBtn.addEventListener('click', async () => {
+      liveRunBtn.disabled = true;
+      liveRunOut.textContent = 'Running live production scan…';
+      const started = performance.now();
+      try {
+        const r = await fetch('/v1/public/preview?mode=predict&q=fed');
+        const ms = Math.max(1, Math.round(performance.now() - started));
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        const sig = j.previewProof?.signature || 'missing';
+        liveRunOut.textContent = [
+          'status: LIVE OK',
+          'latency: ' + ms + 'ms',
+          'scan: ' + (j.scannedPolymarketEvents || 0) + ' Polymarket + ' + (j.scannedKalshiEvents || 0) + ' Kalshi events',
+          'attestation: Ed25519 ' + String(sig).slice(0, 44) + '…',
+          'keyId: ' + (j.previewProof?.keyId || 'missing'),
+          'upgrade: POST /v1/act/predict.arb_scan for the full signed paid report'
+        ].join('\\n');
+      } catch (err) {
+        liveRunOut.textContent = 'Live preview error: ' + err.message + '\\nThe paid API endpoint is still available at /v1/act/predict.arb_scan.';
+      } finally {
+        liveRunBtn.disabled = false;
+      }
     });
   </script>
 </body>

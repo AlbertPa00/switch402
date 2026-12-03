@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
-  "name": "io.github.AlbertPa00/switch402-mcp",
+  "name": "com.switch406/switch406",
   "description": "x402 grid: Polymarket arb, alpha scan, deep extract, quorum oracle & paywalls",
   "version": "0.3.0",
   "title": "Switch406",

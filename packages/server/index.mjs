@@ -1,7 +1,11 @@
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { acceptWebSocketUpgrade, nanoToUsd, usdToNano } from '../protocol/index.mjs'
+import { acceptWebSocketUpgrade, nanoToUsd, sha256Hex, signEd25519, usdToNano } from '../protocol/index.mjs'
 import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
+import { NOTARIZED_CACHE_SKILLS, NotarizedOutputCache, cacheableSkillConfig, parseMaxAgeHeader } from './cache.mjs'
+import { AgentKvStore } from './kv.mjs'
+import { WatchtowerService, renderWatchtowerBadgeSvg } from './watchtower.mjs'
+import { handlePlatformRoutes } from './platformroutes.mjs'
 import {
   HouseUpstream,
   assertSafePublicUrl,
@@ -120,6 +124,21 @@ export function createSwitchServer(opts = {}) {
     allowLoopbackNotaryForTest: Boolean(opts.allowLoopbackNotaryForTest),
   })
 
+  const notarizedCache = new NotarizedOutputCache({
+    maxEntries: Number(opts.notarizedCacheMaxEntries ?? process.env.NOTARIZED_CACHE_MAX_ENTRIES ?? 500),
+  })
+  const kvStore = new AgentKvStore({
+    dataDir: opts.dataDir ?? process.env.DATA_DIR ?? null,
+    maxEntries: Number(opts.kvMaxEntries ?? process.env.KV_MAX_ENTRIES ?? 2000),
+  })
+  const watchtower = new WatchtowerService({
+    ledger,
+    house,
+    dataDir: opts.dataDir ?? process.env.DATA_DIR ?? null,
+    probeExecutor: opts.watchtowerProbeExecutor || null,
+    timerMs: Number(opts.watchtowerTimerMs ?? process.env.WATCHTOWER_TIMER_MS ?? 30_000),
+  })
+
   /** @type {Map<string, number[]>} clientIp -> registration timestamps in last hour */
   const regRateLimits = new Map()
   const maxRegistrationsPerIpPerHour = Number(
@@ -167,6 +186,9 @@ export function createSwitchServer(opts = {}) {
       maxFreePrefixCallsPerIpPerDay,
       previewCache,
       allowLoopbackInspectorForTest,
+      notarizedCache,
+      kvStore,
+      watchtower,
       publicOrigin,
     }).catch((err) => {
       if (!res.headersSent) {
@@ -196,6 +218,9 @@ export function createSwitchServer(opts = {}) {
     payments,
     heartbeat,
     commons,
+    notarizedCache,
+    kvStore,
+    watchtower,
     async listen(port = 0, host = '127.0.0.1') {
       await new Promise((resolve, reject) => {
         server.once('error', reject)
@@ -213,6 +238,8 @@ export function createSwitchServer(opts = {}) {
       heartbeat.close()
       router.close()
       payments.close()
+      kvStore.close()
+      watchtower.close()
       await new Promise((resolve) => server.close(() => resolve()))
       ledger.close()
     },
@@ -242,9 +269,9 @@ async function handleHttpRequest(req, res, ctx) {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-Webhook-Signature, X-Max-Price-Usd'
+    'Authorization, Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-Webhook-Signature, X-Max-Price-Usd, X-Max-Age-Sec, X-Switch402-Session-Key'
   )
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
   if (method === 'OPTIONS') {
     res.writeHead(204)
     res.end()
@@ -275,7 +302,14 @@ async function handleHttpRequest(req, res, ctx) {
       mcpHttp: `${origin}/mcp`,
       topup: `${origin}/topup`,
       scan: `${origin}/scan`,
+      arb: `${origin}/arb`,
+      docs: DOCS_GUIDE_SLUGS.map((s) => `${origin}/docs/${s}`),
       x402Tester: `${origin}/x402-tester`,
+      sessionsX402: `${origin}/v1/sessions/x402`,
+      fastCache: `${origin}/v1/fast/<skill>`,
+      batch: `${origin}/v1/batch`,
+      kv: `${origin}/v1/kv/<namespace>/<key>`,
+      watchtower: `${origin}/v1/watchtower`,
       creators: `${origin}/v1/creators`,
       commons: `${origin}/v1/commons`,
       rebates: `${origin}/v1/commons/rebates`,
@@ -780,6 +814,16 @@ export function switch406BotPaywall() {
           upgradeHint: `POST ${origin}/v1/act/chain.alpha_scan ($0.025/call) for full buy/sell tax, deployer risk, holder concentration & momentum scores`,
         }
       }
+      const outputHash = sha256Hex(JSON.stringify(data))
+      const canonicalPreview = `switch406-preview-v1\n${mode}\n${outputHash}`
+      data.previewProof = {
+        schema: 'switch406-preview-attestation-v1',
+        algorithm: 'Ed25519',
+        keyId: ledger.receiptSigner.keyId,
+        outputSha256: outputHash,
+        canonicalMessage: canonicalPreview,
+        signature: signEd25519(ledger.receiptSigner.privateJwk, canonicalPreview),
+      }
       if (ctx.previewCache) {
         if (ctx.previewCache.size >= 100) {
           const oldestKey = ctx.previewCache.keys().next().value
@@ -978,6 +1022,8 @@ export function switch406BotPaywall() {
     if (house.canFulfill('act:image.generate')) {
       resources.push(`${origin}/v1/images/generations`)
     }
+    resources.push(`${origin}/v1/sessions/x402`)
+    for (const skill of Object.keys(NOTARIZED_CACHE_SKILLS)) resources.push(`${origin}/v1/fast/${skill}`)
     for (const c of snap.creators || []) {
       for (const s of c.skills || []) {
         resources.push(`${origin}/s/@${c.handle}/${s.skill}`)
@@ -1734,7 +1780,7 @@ export function switch406BotPaywall() {
     const maxPriceUsd = req.headers['x-max-price-usd'] ? Number(req.headers['x-max-price-usd']) : Infinity
     const capability = 'act:image.generate'
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
-    if (hasPaymentSig && !router.canFulfill(capability, maxPriceUsd)) {
+    if (hasPaymentSig && !cacheHit && !router.canFulfill(capability, maxPriceUsd)) {
       sendJson(res, 503, {
         error: `No online P2P seller or House upstream currently available for ${capability} — your x402 payment was NOT settled.`,
       })
@@ -1802,11 +1848,28 @@ export function switch406BotPaywall() {
     return
   }
 
+  // 4b. High-margin platform services: x402 sessions, KV, batch, watchtower, badges
+  if (
+    await handlePlatformRoutes(req, res, ctx, {
+      sendJson,
+      readJsonBody,
+      resolveBuyerAndReserve,
+      authenticateBearer,
+      rejectIfSubKey,
+      consumeIpRateWindow,
+      getClientIp,
+    })
+  ) {
+    return
+  }
+
   // 5. Universal Atomic Action Endpoint (`POST|GET /v1/act/:skill`)
-  if ((method === 'POST' || method === 'GET') && pathname.startsWith('/v1/act/')) {
-    const skill = decodeURIComponent(pathname.slice('/v1/act/'.length))
+  if ((method === 'POST' || method === 'GET') && (pathname.startsWith('/v1/act/') || pathname.startsWith('/v1/fast/'))) {
+    const isFastRoute = pathname.startsWith('/v1/fast/')
+    const routePrefix = isFastRoute ? '/v1/fast/' : '/v1/act/'
+    const skill = decodeURIComponent(pathname.slice(routePrefix.length))
     if (!skill) {
-      sendJson(res, 400, { error: 'Missing skill name in /v1/act/:skill' })
+      sendJson(res, 400, { error: 'Missing skill name in /v1/act/:skill or /v1/fast/:skill' })
       return
     }
     const input =
@@ -1819,6 +1882,19 @@ export function switch406BotPaywall() {
       : Infinity
 
     const capability = `act:${skill}`
+    const cacheCfg = cacheableSkillConfig(skill)
+    if (isFastRoute && !cacheCfg) {
+      sendJson(res, 400, {
+        error: `/v1/fast/${skill} is not cache-eligible. Supported fast skills: chain.alpha_scan, predict.arb_scan, web.fetch_markdown, web.deep_extract`,
+      })
+      return
+    }
+    const cacheMaxAgeMs = cacheCfg
+      ? isFastRoute
+        ? cacheCfg.defaultMaxAgeMs
+        : parseMaxAgeHeader(req.headers['x-max-age-sec'], cacheCfg)
+      : null
+    const cacheHit = cacheCfg && cacheMaxAgeMs ? ctx.notarizedCache.get(skill, input, cacheMaxAgeMs) : null
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (hasPaymentSig && !router.canFulfill(capability, maxPriceUsd)) {
       sendJson(res, 503, {
@@ -1827,7 +1903,9 @@ export function switch406BotPaywall() {
       return
     }
 
-    const reserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
+    const fullReserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
+    // Cache hits are pre-priced before the x402 challenge so keyless buyers never sign a full-price payment.
+    const reserveNano = cacheHit ? (fullReserveNano + 1n) / 2n : fullReserveNano
 
     // IP-capped zero-cost demo sandbox ONLY on zero-wholesale local utilities (blocks Sybil API drain!)
     const bearerAgent = authenticateBearer(req, ledger)
@@ -1906,23 +1984,60 @@ export function switch406BotPaywall() {
     const abortCtrl = createResponseAbortController(res)
 
     try {
-      const out =
-        skill === 'oracle.quorum_verify'
-          ? await router.routeQuorumVerify({
-              buyerId: authResult.buyerId,
-              reservationId: authResult.reservationId,
-              input,
-              signal: abortCtrl.signal,
-            })
-          : await router.routeAct({
-              buyerId: authResult.buyerId,
-              reservationId: authResult.reservationId,
-              skill,
-              input,
-              maxPriceUsd,
-              signal: abortCtrl.signal,
-            })
-      const rebate = commons.applyCapabilityRebate({
+      const startedAt = Date.now()
+      let out
+      if (cacheHit) {
+        const latencyMs = Date.now() - startedAt
+        const settlement = ledger.settlePlatformService({
+          reservationId: authResult.reservationId,
+          buyerId: authResult.buyerId,
+          capability: `fast_cache.${skill}`,
+          grossNano: reserveNano,
+          units: 1,
+          latencyMs,
+        })
+        ledger.attachReceiptProof(settlement.receiptId, {
+          input,
+          output: cacheHit.output,
+          publicSummary: buildPublicAttestationSummary(skill, cacheHit.output),
+        })
+        ctx.notarizedCache.markHit(skill, input)
+        out = {
+          mode: 'notarized_cache_hit',
+          provider: cacheHit.provider || 'switch406_cache',
+          latencyMs,
+          output: cacheHit.output,
+          settlement,
+        }
+      } else {
+        out =
+          skill === 'oracle.quorum_verify'
+            ? await router.routeQuorumVerify({
+                buyerId: authResult.buyerId,
+                reservationId: authResult.reservationId,
+                input,
+                signal: abortCtrl.signal,
+              })
+            : await router.routeAct({
+                buyerId: authResult.buyerId,
+                reservationId: authResult.reservationId,
+                skill,
+                input,
+                maxPriceUsd,
+                signal: abortCtrl.signal,
+              })
+        if (cacheCfg && out.mode === 'house_fallback') {
+          ctx.notarizedCache.put(skill, input, {
+            output: out.output,
+            sourceReceiptId: out.settlement.receiptId,
+            provider: out.provider,
+            mode: out.mode,
+          })
+        }
+      }
+      const rebate = cacheHit
+        ? null
+        : commons.applyCapabilityRebate({
         capability,
         buyerId: authResult.buyerId,
         sellerId: out.provider,
@@ -1943,6 +2058,20 @@ export function switch406BotPaywall() {
           costUsd: nanoToUsd(out.settlement.grossNano, 6),
           ...(rebate ? { rebate } : {}),
           latencyMs: out.latencyMs,
+          ...(cacheHit
+            ? {
+                cache: {
+                  hit: true,
+                  ageMs: cacheHit.ageMs,
+                  maxAgeMs: cacheMaxAgeMs,
+                  sourceReceiptId: cacheHit.sourceReceiptId,
+                  outputSha256: cacheHit.outputSha256,
+                  discount: 'approximately_50_percent',
+                },
+              }
+            : cacheCfg
+              ? { cache: { hit: false, eligible: true, maxAgeMs: cacheCfg.defaultMaxAgeMs } }
+              : {}),
           output: out.output,
         },
         {
@@ -2020,10 +2149,23 @@ export function switch406BotPaywall() {
         method === 'POST'
           ? await readJsonBody(req)
           : Object.fromEntries(url.searchParams.entries())
+      if (input && typeof input === 'object' && !Array.isArray(input)) delete input._switch406Dependencies
 
-      const reserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
       const storefront = router.getCreatorStorefront(cleanHandle, origin)
       const skillMeta = storefront?.skills?.find((s) => s.skill === skill)
+      const depPlans = (Array.isArray(skillMeta?.dependencies) ? skillMeta.dependencies : []).map((dep) => {
+        const depCapability = String(dep.capability || '')
+        const depSkill = depCapability.startsWith('act:') ? depCapability.slice(4) : depCapability
+        const depInput = dep.useBuyerInput ? { ...(dep.input || {}), ...input } : { ...(dep.input || {}) }
+        return {
+          ...dep,
+          skill: depSkill,
+          input: depInput,
+          reserveNano: router.estimateBuyerReserveNano(depCapability, depInput, Infinity),
+        }
+      })
+      const parentReserveNano = router.estimateBuyerReserveNano(capability, input, maxPriceUsd)
+      const reserveNano = depPlans.reduce((sum, dep) => sum + dep.reserveNano, parentReserveNano)
 
       const authResult = await resolveBuyerAndReserve({
         req,
@@ -2035,21 +2177,71 @@ export function switch406BotPaywall() {
         method,
         description: skillMeta?.description || `Creator endpoint @${cleanHandle}/${skill}`,
         reserveNano,
-        policyCapabilities: [capability],
+        policyCapabilities: [capability, ...depPlans.map((dep) => dep.capability)],
         inputSchema: skillMeta?.inputSchema || null,
       })
       if (!authResult) return
 
       const abortCtrl = createResponseAbortController(res)
       try {
+        // Composable creator pipelines: split the aggregate buyer reservation synchronously,
+        // execute declared Switch406 upstream dependencies as their own settled ledger hops,
+        // then inject their receipted outputs into the parent creator payload.
+        let parentReservationId = authResult.reservationId
+        let composedInput = input
+        const dependencyResults = []
+        if (depPlans.length > 0) {
+          const subKeyId = req._authSubKey?.id || null
+          ledger.releaseReservation(authResult.reservationId)
+          parentReservationId = ledger.reserve(authResult.buyerId, parentReserveNano, 'call', subKeyId)
+          if (!parentReservationId) throw new Error('Insufficient balance while splitting pipeline reservation')
+          for (const dep of depPlans) {
+            const depReservationId = ledger.reserve(authResult.buyerId, dep.reserveNano, 'call', subKeyId)
+            if (!depReservationId) {
+              ledger.releaseReservation(parentReservationId)
+              throw new Error(`Insufficient balance for pipeline dependency ${dep.capability}`)
+            }
+            try {
+              const depOut = await router.routeAct({
+                buyerId: authResult.buyerId,
+                reservationId: depReservationId,
+                skill: dep.skill,
+                input: dep.input,
+                maxPriceUsd: Infinity,
+                signal: abortCtrl.signal,
+              })
+              dependencyResults.push({
+                capability: dep.capability,
+                receiptId: depOut.settlement.receiptId,
+                costUsd: nanoToUsd(depOut.settlement.grossNano, 6),
+                latencyMs: depOut.latencyMs,
+                output: depOut.output,
+              })
+            } catch (depErr) {
+              if (dep.required) {
+                ledger.releaseReservation(parentReservationId)
+                throw new Error(`Required pipeline dependency ${dep.capability} failed: ${depErr.message}`)
+              }
+              dependencyResults.push({ capability: dep.capability, error: depErr.message || String(depErr) })
+            }
+          }
+          composedInput = {
+            ...input,
+            _switch406Dependencies: Object.fromEntries(
+              dependencyResults.map((dep) => [dep.capability, dep.output ? { receiptId: dep.receiptId, output: dep.output } : { error: dep.error }])
+            ),
+          }
+        }
+
         const out = await router.routeAct({
           buyerId: authResult.buyerId,
-          reservationId: authResult.reservationId,
+          reservationId: parentReservationId,
           skill: `@${cleanHandle}/${skill}`,
-          input,
+          input: composedInput,
           maxPriceUsd,
           signal: abortCtrl.signal,
         })
+        const totalGrossNano = dependencyResults.reduce((sum, dep) => sum + (dep.costUsd ? usdToNano(dep.costUsd) : 0n), out.settlement.grossNano)
         const rebate = commons.applyCapabilityRebate({
           capability,
           buyerId: authResult.buyerId,
@@ -2069,9 +2261,11 @@ export function switch406BotPaywall() {
             provider: out.provider,
             receiptId: out.settlement.receiptId,
             receiptUrl,
-            costUsd: nanoToUsd(out.settlement.grossNano, 6),
+            costUsd: nanoToUsd(totalGrossNano, 6),
+            creatorCostUsd: nanoToUsd(out.settlement.grossNano, 6),
+            ...(dependencyResults.length ? { dependencies: dependencyResults.map((d) => ({ ...d, output: undefined })) } : {}),
             ...(rebate ? { rebate } : {}),
-            latencyMs: out.latencyMs,
+            latencyMs: out.latencyMs + dependencyResults.reduce((sum, d) => sum + (d.latencyMs || 0), 0),
             output: out.output,
           },
           {
@@ -2080,7 +2274,7 @@ export function switch406BotPaywall() {
             'X-Switch402-Receipt-Url': receiptUrl,
             'X-Switch402-Mode': out.mode,
             'X-Switch402-Provider': out.provider,
-            'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+            'X-Switch402-Cost-Usd': nanoToUsd(totalGrossNano, 6),
             ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
             ...(authResult.paymentResponseHeader
               ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
@@ -2626,6 +2820,7 @@ export function switch406BotPaywall() {
       maxLatencyMs,
       excludeAgentId: preAuth ? preAuth.id : null,
       commons,
+      watchtower: ctx.watchtower,
       input,
     })
     if (ranked.candidates.length === 0) {
@@ -4204,6 +4399,7 @@ async function handleRemoteMcp(req, res, ctx) {
           maxLatencyMs,
           excludeAgentId: agent.id,
           commons,
+          watchtower: ctx.watchtower,
           input: toolArgs.input || {},
         })
         if (ranked.candidates.length === 0) {

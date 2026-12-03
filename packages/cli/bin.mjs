@@ -295,11 +295,26 @@ async function main() {
       handlerFn = createHttpProxyHandler(String(flags.proxy), { headers: extraHeaders })
     }
 
+    let dependencies = []
+    if (flags.dependencies) {
+      try {
+        const parsed = JSON.parse(String(flags.dependencies))
+        dependencies = Array.isArray(parsed) ? parsed : [parsed]
+      } catch {
+        dependencies = String(flags.dependencies)
+          .split(',')
+          .map((cap) => cap.trim())
+          .filter(Boolean)
+          .map((capability) => ({ capability, useBuyerInput: Boolean(flags['dependency-use-buyer-input']) }))
+      }
+    }
+
     const capabilities = [
       {
         capability: capName,
         pricePerCallUsd: priceUsd,
         description: flags.desc || `Hosted paywall @${cleanHandle}/${cleanSkill}`,
+        ...(dependencies.length ? { dependencies } : {}),
       },
     ]
     const handlers = { [capName]: handlerFn }
@@ -418,6 +433,7 @@ Quick test:
   console.log(`Switch402 CLI — Agent API Grid, Oracle Mesh & Creator Paywalls (Keep 90%)
 Commands:
   switch402 publish --handle you --skill research --price 0.02 --proxy http://127.0.0.1:8000/run
+  switch402 publish --handle you --skill brief --price 0.04 --script ./brief.mjs --dependencies predict.arb_scan
   switch402 publish --handle you --skill tool --price 0.01 --script ./handler.mjs
   switch402 serve --oracle [--server URL]
   switch402 serve --auto-ollama [--server URL] [--local-url http://127.0.0.1:11434/v1]

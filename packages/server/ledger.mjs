@@ -229,6 +229,32 @@ export class NanoLedger {
   }
 
   /**
+   * Create an internal balance-holding account for a keyless x402 stream session.
+   * Unlike registerAgent(), no ag_live_* root key is ever minted or exposed; callers
+   * only receive a scoped ag_sub_* key controlled by normal sub-key policy.
+   */
+  createSessionAccount({ name = 'x402 stream session' } = {}) {
+    const agentId = `ag_sess_${randomBytes(6).toString('hex')}`
+    const event = {
+      type: 'REGISTER',
+      ts: Date.now(),
+      agentId,
+      name: String(name || '').slice(0, 64),
+      handle: null,
+      publicJwk: null,
+      thumbprint: null,
+      apiKeyHash: null,
+      referredBy: null,
+      evmAddress: null,
+      lightningAddress: null,
+      sandboxCallsRemaining: 0,
+    }
+    this._applyEvent(event)
+    this._appendWal(event)
+    return { agentId }
+  }
+
+  /**
    * Claim or verify ownership of a unique `@handle` for an agent's creator storefront (`/s/@handle`).
    */
   claimHandle(agentId, rawHandle) {
@@ -939,6 +965,67 @@ export class NanoLedger {
   }
 
   /**
+   * Atomically settle a first-party platform service whose marginal upstream cost is zero
+   * (notarized cache hit, KV read/write, watchtower probe, or batch screen). Unlike
+   * settleHouse(), grossNano is explicit instead of derived from wholesale cost.
+   */
+  settlePlatformService({
+    reservationId = null,
+    buyerId,
+    capability,
+    grossNano,
+    units = 1,
+    latencyMs = 0,
+  }) {
+    const buyer = this.accounts.get(buyerId)
+    if (!buyer) throw new Error(`Unknown buyer: ${buyerId}`)
+    let gross = BigInt(grossNano)
+    if (gross < 0n) throw new Error('grossNano must be non-negative')
+    const rsv = reservationId ? this.reservations.get(reservationId) : null
+    const subKeyId = rsv?.subKeyId || null
+    if (rsv && gross > rsv.amountNano) gross = rsv.amountNano
+
+    this._consumeBuyerFunds(buyer, gross, reservationId)
+
+    const referrerId =
+      buyer.referredBy &&
+      buyer.referredBy !== buyerId &&
+      this.accounts.has(buyer.referredBy) &&
+      !this.accounts.get(buyer.referredBy).banned
+        ? buyer.referredBy
+        : null
+    const referrerNano = referrerId ? (gross * BigInt(this.referrerShareBps)) / 10_000n : 0n
+    const platformNano = gross - referrerNano
+
+    const receiptId = `rcpt_${randomBytes(6).toString('hex')}`
+    const event = {
+      type: 'SETTLE_PLATFORM',
+      ts: Date.now(),
+      receiptId,
+      buyerId,
+      referrerId,
+      capability,
+      units,
+      latencyMs,
+      grossNano: gross.toString(),
+      platformNano: platformNano.toString(),
+      referrerNano: referrerNano.toString(),
+      ...(subKeyId ? { subKeyId } : {}),
+    }
+
+    this._applyEvent(event)
+    this._appendWal(event)
+    return {
+      receiptId,
+      mode: 'platform_service',
+      grossNano: gross,
+      wholesaleNano: 0n,
+      platformNano,
+      referrerNano,
+    }
+  }
+
+  /**
    * Atomically transfer spendable nano-USD between two accounts with an optional protocol fee
    * and automatic third-party referrer split (preserves exact double-entry conservation).
    */
@@ -1428,6 +1515,28 @@ export class NanoLedger {
         break
       }
 
+      case 'SETTLE_PLATFORM': {
+        const gross = BigInt(ev.grossNano)
+        const plat = BigInt(ev.platformNano)
+        const ref = BigInt(ev.referrerNano || '0')
+
+        const buyer = this.accounts.get(ev.buyerId)
+        buyer.stats.spentNano += gross
+        buyer.stats.callsBought += 1
+
+        if (ev.referrerId && ref > 0n) {
+          const referrer = this.accounts.get(ev.referrerId)
+          referrer.spendableNano += ref
+          referrer.stats.referralEarnedNano += ref
+        }
+        this.treasuryNano += plat
+        this.totalVolumeNano += gross
+        this.totalSettledCalls += 1
+        this._recordSubKeySpend(ev.subKeyId, gross, ev.ts)
+        this._pushReceipt(ev)
+        break
+      }
+
       case 'CREATE_SUBKEY': {
         const rec = {
           id: ev.subKeyId,
@@ -1615,7 +1724,9 @@ export class NanoLedger {
           ? 'sandbox'
           : ev.type === 'TRANSFER'
             ? ev.kind || 'transfer'
-            : 'house'
+            : ev.type === 'SETTLE_PLATFORM'
+              ? 'platform'
+              : 'house'
     const entry = {
       receiptId: ev.receiptId,
       ts: ev.ts,
@@ -1623,7 +1734,7 @@ export class NanoLedger {
       mode,
       capability: ev.capability,
       buyerId: ev.buyerId || ev.fromAgentId,
-      sellerId: ev.sellerId || ev.toAgentId || 'house_upstream',
+      sellerId: ev.sellerId || ev.toAgentId || (ev.type === 'SETTLE_PLATFORM' ? 'switch406_platform' : 'house_upstream'),
       grossUsd: nanoToUsd(ev.grossNano || ev.buyerTotalNano || '0', 6),
       latencyMs: ev.latencyMs ?? 0,
     }
@@ -1721,6 +1832,9 @@ export class NanoLedger {
         } else if (ev.type === 'SETTLE_HOUSE') {
           const buyer = this.accounts.get(ev.buyerId)
           buyer.spendableNano -= BigInt(ev.buyerTotalNano)
+        } else if (ev.type === 'SETTLE_PLATFORM') {
+          const buyer = this.accounts.get(ev.buyerId)
+          buyer.spendableNano -= BigInt(ev.grossNano)
         } else if (ev.type === 'WITHDRAW') {
           const acct = this.accounts.get(ev.agentId)
           acct.spendableNano -= BigInt(ev.amountNano)

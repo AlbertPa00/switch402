@@ -8,6 +8,26 @@ import {
   normalizeMarketSymbol,
 } from './upstream.mjs'
 
+function sanitizePipelineDependencies(raw, selfCapability) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw.slice(0, 5)) {
+    const capability = String(item?.capability || item?.skill || '').trim()
+    const normalized = capability.startsWith('act:') ? capability : capability ? `act:${capability}` : ''
+    if (!/^act:(@[a-z0-9][a-z0-9_-]{1,30}\/)?[a-zA-Z0-9._/-]{2,80}$/.test(normalized)) continue
+    if (normalized === selfCapability || seen.has(normalized)) continue
+    seen.add(normalized)
+    out.push({
+      capability: normalized,
+      input: item?.input && typeof item.input === 'object' && !Array.isArray(item.input) ? item.input : {},
+      useBuyerInput: Boolean(item?.useBuyerInput),
+      required: item?.required !== false,
+    })
+  }
+  return out
+}
+
 /**
  * Hardened Live WebSocket Seller Registry, Score-Based Router, TTFT Auto-Failover & 1% Canary Slashing Engine.
  */
@@ -185,6 +205,7 @@ export class SellerRouter {
         inputSchema: c.inputSchema || null,
         outputSchema: c.outputSchema || null,
         canaryVector: c.canaryVector || null,
+        dependencies: sanitizePipelineDependencies(c.dependencies, capName),
       })
     }
 
@@ -1215,6 +1236,7 @@ export class SellerRouter {
             description: cap.description || `Creator endpoint @${clean}/${skillSlug}`,
             inputSchema: cap.inputSchema || null,
             outputSchema: cap.outputSchema || null,
+            dependencies: cap.dependencies || [],
             emaLatencyMs: s.emaLatencyMs,
             ...(lat ? { p50LatencyMs: lat.p50Ms, p95LatencyMs: lat.p95Ms, settledCalls: lat.calls } : {}),
             ...(publicOrigin
@@ -1280,6 +1302,7 @@ export class SellerRouter {
     maxLatencyMs = 15_000,
     excludeAgentId = null,
     commons = null,
+    watchtower = null,
     input = {},
   } = {}) {
     const cleanCap = String(capability || '').trim()
@@ -1378,8 +1401,9 @@ export class SellerRouter {
       if (effectiveUsd > maxBudgetUsd) continue
       if (item.emaLatencyMs > maxLatencyMs) continue
 
+      const watchtowerBoost = watchtower?.getPriorityBoostForCapability?.(item.capability) || 0
       const utilityScore =
-        (relevance * Math.pow(Math.max(item.emaSuccess, 0.1), 2)) /
+        (relevance * (1 + watchtowerBoost) * Math.pow(Math.max(item.emaSuccess, 0.1), 2)) /
         ((effectiveUsd + 0.0005) * (1 + item.emaLatencyMs / 2500))
 
       matches.push({
@@ -1395,6 +1419,7 @@ export class SellerRouter {
         rebatePoolId: bestRebate?.id || null,
         estimatedRebateUsd: rebateUsd.toFixed(6),
         effectiveUsd: effectiveUsd.toFixed(6),
+        watchtowerBoost,
         utilityScore: Number(utilityScore.toFixed(2)),
       })
     }

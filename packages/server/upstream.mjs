@@ -379,6 +379,15 @@ export class HouseUpstream {
     this.unmetDemandTracker.set(capability, prev)
   }
 
+  estimateHouseBuyerNano(skill) {
+    const wholesaleNano = usdToNano(this.skillWholesaleUsd[skill] || '0.001')
+    return wholesaleNano + (wholesaleNano * BigInt(this.houseMarginBps)) / 10_000n
+  }
+
+  estimateHouseWholesaleNano(skill) {
+    return usdToNano(this.skillWholesaleUsd[skill] || '0.001')
+  }
+
   listAvailableCapabilities() {
     const marginMult = 1 + this.houseMarginBps / 10_000
     const hasUpstream = Boolean(this.upstreamUrl && this.upstreamKey)

@@ -6,7 +6,6 @@ on:
     tags: ['v*']
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
@@ -14,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MCP_PUBLISHER_VERSION: v1.8.1
+      MCP_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -22,11 +22,11 @@ jobs:
           set -euo pipefail
           curl -fL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
 
-      - name: Authenticate via GitHub Actions OIDC
-        run: ./mcp-publisher login github-oidc
+      - name: Authenticate for switch406.com HTTP namespace
+        run: ./mcp-publisher login http --domain switch406.com
 
       - name: Validate server.json
         run: ./mcp-publisher validate
 
-      - name: Publish to registry.modelcontextprotocol.io
+      - name: Publish com.switch406/switch406 to registry.modelcontextprotocol.io
         run: ./mcp-publisher publish

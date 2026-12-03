@@ -1,7 +1,7 @@
 {
   "name": "switch402-mcp",
   "version": "0.3.0",
-  "mcpName": "io.github.AlbertPa00/switch402-mcp",
+  "mcpName": "com.switch406/switch406",
   "type": "module",
   "license": "MIT",
   "description": "Switch402 MCP Server — Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, Frontier LLMs/Images & Card/x402/Lightning Wallet",

@@ -17,6 +17,7 @@ import {
   verifyEd25519,
 } from '../packages/protocol/index.mjs'
 import { createSwitchServer } from '../packages/server/index.mjs'
+import { renderArbLeaderboardHtml, renderTokenPageHtml } from '../packages/server/seopages.mjs'
 import { evaluateQuorumConsensus } from '../packages/server/router.mjs'
 import { SwitchWorker, createHttpProxyHandler } from '../packages/cli/worker.mjs'
 import {
@@ -2601,3 +2602,155 @@ function postJson(urlStr, body, extraHeaders = {}) {
     req.end(payload)
   })
 }
+
+test('17. High-margin agent infrastructure: SEO units, notarized cache, x402 stream session, KV CAS, batch, and watchtower', async () => {
+  // 17A. Public SEO renderers format typed risk objects and bps units correctly
+  const tokenHtml = renderTokenPageHtml('http://local', 'base', '0xabc', {
+    token: { symbol: 'ABC' },
+    safetyScore: 72,
+    redFlags: [{ code: 'high_tax', severity: 'high', detail: 'Sell tax is 12%' }],
+    greenFlags: ['liquidity locked'],
+    market: {},
+  })
+  assert.match(tokenHtml, /HIGH: Sell tax is 12%/)
+  assert.doesNotMatch(tokenHtml, /\[object Object\]/)
+  const arbHtml = renderArbLeaderboardHtml('http://local', {
+    scannedPolymarketEvents: 1,
+    scannedKalshiEvents: 1,
+    crossVenueMatches: [{ polymarketQuestion: 'Fed cut?', crossVenueEdgeBps: 235, buyLowerVenue: 'kalshi_yes' }],
+    wideSpreadOpportunities: [{ question: 'Wide?', venue: 'polymarket', spreadBps: 140 }],
+    multiOutcomeArbs: [],
+    topMarkets: [],
+  })
+  assert.match(arbHtml, /2\.35%/)
+  assert.match(arbHtml, /1\.40%/)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-platform-'))
+  const app = createSwitchServer({
+    dataDir: tmpDir,
+    customX402Verifier: async (sig, reqObj) =>
+      sig === 'stream_ok' ? { isValid: true, txHash: '0xstream', amount: reqObj.amount } : { isValid: false, invalidReason: 'bad sig' },
+    watchtowerProbeExecutor: async () => ({ ok: true, status: 200 }),
+  })
+  let houseCalls = 0
+  app.house.executeSkill = async () => ({
+    wholesaleNano: usdToNano('0.020'),
+    output: { safetyScore: 82, momentumScore: 61, run: ++houseCalls },
+  })
+  const { url } = await app.listen(0)
+  const post = async (pathName, body, headers = {}) => {
+    const r = await fetch(`${url}${pathName}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    })
+    return { status: r.status, headers: r.headers, body: await r.json() }
+  }
+  const putJson = async (pathName, body, headers = {}) => {
+    const r = await fetch(`${url}${pathName}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    })
+    return { status: r.status, body: await r.json() }
+  }
+
+  try {
+    // 17B. One keyless x402 payment mints a reusable ag_sub_* stream key
+    const challenge = await post('/v1/sessions/x402?amountUsd=0.25', {})
+    assert.equal(challenge.status, 402)
+    const sess = await post('/v1/sessions/x402?amountUsd=0.25', {}, { 'PAYMENT-SIGNATURE': 'stream_ok' })
+    assert.equal(sess.status, 201)
+    assert.ok(sess.body.sessionKey.startsWith('ag_sub_'))
+    assert.equal(sess.body.balanceUsd, '0.250000')
+    assert.equal(sess.headers.get('x-switch402-session-key'), sess.body.sessionKey)
+    const auth = { Authorization: `Bearer ${sess.body.sessionKey}` }
+
+    // 17C. First intelligence call pays full price; subsequent fresh calls hit signed cache at 50%
+    const scanInput = { address: '0xabc', chain: 'base' }
+    const first = await post('/v1/act/chain.alpha_scan', scanInput, auth)
+    assert.equal(first.status, 200)
+    assert.equal(first.body.mode, 'house_fallback')
+    assert.equal(first.body.costUsd, '0.025000')
+    const second = await post('/v1/act/chain.alpha_scan', scanInput, { ...auth, 'X-Max-Age-Sec': '60' })
+    assert.equal(second.status, 200)
+    assert.equal(second.body.mode, 'notarized_cache_hit')
+    assert.equal(second.body.costUsd, '0.012500')
+    assert.equal(second.body.cache.sourceReceiptId, first.body.receiptId)
+    assert.equal(houseCalls, 1)
+    const fast = await post('/v1/fast/chain.alpha_scan', scanInput, auth)
+    assert.equal(fast.status, 200)
+    assert.equal(fast.body.mode, 'notarized_cache_hit')
+    assert.equal(houseCalls, 1)
+
+    // 17D. Encrypted wallet-scoped KV read/write + compare-and-swap conflict semantics
+    const put1 = await putJson('/v1/kv/swarm/cursor', { value: { cursor: 10 }, ttlSeconds: 120 }, auth)
+    assert.equal(put1.status, 200)
+    assert.equal(put1.body.version, 1)
+    assert.ok(put1.body.signature)
+    const badCas = await putJson('/v1/kv/swarm/cursor?ifMatchVersion=9', { value: { cursor: 11 } }, auth)
+    assert.equal(badCas.status, 409)
+    assert.equal(badCas.body.currentVersion, 1)
+    const goodCas = await putJson('/v1/kv/swarm/cursor?ifMatchVersion=1', { value: { cursor: 11 } }, auth)
+    assert.equal(goodCas.status, 200)
+    assert.equal(goodCas.body.version, 2)
+    const kvGetRes = await fetch(`${url}/v1/kv/swarm/cursor`, { headers: auth })
+    const kvGet = await kvGetRes.json()
+    assert.equal(kvGetRes.status, 200)
+    assert.deepEqual(kvGet.value, { cursor: 11 })
+    const walText = fs.readFileSync(path.join(tmpDir, 'kv.wal.jsonl'), 'utf8')
+    assert.doesNotMatch(walText, /cursor\\":10|cursor\\":11/)
+
+    // 17E. Signal-gated batch charges full only on matches and screens/redacts non-matches
+    const beforeBatch = app.ledger.getAgent(sess.body.agentId).spendableNano
+    const batch = await post(
+      '/v1/batch',
+      {
+        items: [
+          { skill: 'chain.alpha_scan', input: { address: '0xabc', chain: 'base' } },
+          { skill: 'chain.alpha_scan', input: { address: '0xdef', chain: 'base' } },
+        ],
+        onlyFullChargeWhere: 'safetyScore >= 90',
+      },
+      auth
+    )
+    assert.equal(batch.status, 200)
+    assert.equal(batch.body.costUsd, '0.002000')
+    assert.equal(batch.body.items.length, 2)
+    assert.equal(batch.body.items[0].matched, false)
+    assert.equal(batch.body.items[0].output.redacted, true)
+    const afterBatch = app.ledger.getAgent(sess.body.agentId).spendableNano
+    assert.equal(beforeBatch - afterBatch, usdToNano('0.002'))
+
+    // 17F. Paid watchtower probe flips public SVG badge green/verified and settles internally
+    const wt = await post('/v1/watchtower', { kind: 'agent', agentId: sess.body.agentId }, auth)
+    assert.equal(wt.status, 201)
+    assert.equal(wt.body.monitor.badge.state, 'verified')
+    const badgeRes = await fetch(`${url}/badge/agent/${sess.body.agentId}.svg`)
+    const badgeSvg = await badgeRes.text()
+    assert.equal(badgeRes.status, 200)
+    assert.match(badgeSvg, /Switch406 Verified/)
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+
+    // 17G. KV + watchtower state reload from their WALs without plaintext value leakage
+    await app.close()
+    const app2 = createSwitchServer({
+      dataDir: tmpDir,
+      watchtowerProbeExecutor: async () => ({ ok: true, status: 200 }),
+    })
+    const { url: url2 } = await app2.listen(0)
+    try {
+      const get2Res = await fetch(`${url2}/v1/kv/swarm/cursor`, { headers: auth })
+      const get2 = await get2Res.json()
+      assert.equal(get2Res.status, 200)
+      assert.equal(get2.version, 2)
+      assert.deepEqual(get2.value, { cursor: 11 })
+      assert.equal(app2.watchtower.monitors.size >= 1, true)
+      assert.equal(app2.ledger.verifyInvariant().balanced, true)
+    } finally {
+      await app2.close()
+    }
+  } finally {
+    try { await app.close() } catch {}
+  }
+})
