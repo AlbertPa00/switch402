@@ -1,6 +1,6 @@
 {
   "name": "switch402",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
   "description": "Switch402 CLI & Creator Paywall — publish any local script or API to a hosted x402/Card/MCP paywall in 30s (keep 90%), or join the Oracle/GPU grid",

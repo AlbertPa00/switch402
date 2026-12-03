@@ -1,6 +1,6 @@
 {
   "name": "switch402-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mcpName": "io.github.AlbertPa00/switch402-mcp",
   "type": "module",
   "license": "MIT",
