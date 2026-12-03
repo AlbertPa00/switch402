@@ -287,6 +287,52 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  // 1B3. Crawler plumbing: robots.txt + sitemap.xml (indexable tools/funnels, AI bots explicitly allowed)
+  if (method === 'GET' && pathname === '/robots.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end(`User-agent: *
+Allow: /scan
+Allow: /x402-tester
+Allow: /paywall
+Allow: /topup
+Allow: /llms.txt
+Allow: /openapi.json
+Allow: /s/
+Disallow: /v1/
+Disallow: /ws/
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+Sitemap: ${origin}/sitemap.xml
+`)
+    return
+  }
+
+  if (method === 'GET' && pathname === '/sitemap.xml') {
+    const today = new Date().toISOString().slice(0, 10)
+    const urls = ['/', '/scan', '/x402-tester', '/paywall', '/topup', '/llms.txt', '/openapi.json']
+    res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' })
+    res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls.map(u => `  <url><loc>${origin}${u}</loc><lastmod>${today}</lastmod><changefreq>${u === '/scan' ? 'hourly' : 'weekly'}</changefreq><priority>${u === '/' ? '1.0' : u === '/scan' ? '0.9' : '0.7'}</priority></url>`).join('\n')}
+</urlset>
+`)
+    return
+  }
+
   // 1B2. "Cloudflare 402" Edge AI Bot-Paywall Generator (`/paywall` + downloadable scripts)
   if (method === 'GET' && pathname === '/paywall') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
