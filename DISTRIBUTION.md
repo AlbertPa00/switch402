@@ -17,7 +17,7 @@ Long-term userbase growth ops log. Update the status column as items land.
 | pay.sh registry | ❌ n/a | Solana-foundation MPP gateway stack (`pay` CLI) — catalogs provider gateways, not external x402 endpoints |
 | app.ampersend.ai | 🔲 account | Marketplace behind sign-in — human step |
 | Official MCP Registry | ✅ LIVE | `dev.fly.switch402/switch402` published via HTTP (Ed25519) auth. Re-publish canonical `io.github.AlbertPa00/switch402-mcp` (`server.json` points to `https://switch406.com/mcp`, title `Switch406`) after npm `0.2.0` |
-| Official MCP Registry (canonical) | ⏳ pending npm | `io.github.AlbertPa00/switch402-mcp` at 0.1.1 — republish `0.2.0` after `npm publish` (see below) |
+| Official MCP Registry (canonical) | ✅ LIVE | `io.github.AlbertPa00/switch402-mcp` at **0.3.0** LIVE (npm 0.3.0 published 2026-12-03, registry republished via CI tag v0.3.0) |
 | awesome-mcp-servers | ⏳ PR open | https://github.com/punkpeye/awesome-mcp-servers/pull/20632 — Aggregators section, Glama badge in README |
 | xpaysh/awesome-x402 | ⏳ PR open | https://github.com/xpaysh/awesome-x402/pull/2354 — Ecosystem Projects |
 | Merit awesome-agentic-commerce | ⏳ PR open | https://github.com/Merit-Systems/awesome-agentic-commerce/pull/920 — Ecosystem section |
@@ -95,3 +95,9 @@ Long-term userbase growth ops log. Update the status column as items land.
 - PR eltociear/awesome-molt-ecosystem#51 — Tier A row (verified)
 - YourAITools agent submit API: sub_9jc848wzcs slug=switch402 — all auto checks passed (health/InjectScan/PayGuard), pending manual review.
 - Pending human steps: npm `0.2.0` publish (`--auth-type=web`), Stripe Fly secrets + webhook, Base Builder Grant S2 submit, ERC-8004 on-chain registration.
+
+## 2026-12-03 updates
+- npm: `switch402@0.3.0` + `switch402-mcp@0.3.0` LIVE (0.3.0 = 5 Economy OS tools in MCP, CLI defaults to switch406.com)
+- Official MCP Registry: `io.github.AlbertPa00/switch402-mcp` at 0.3.0 (CI workflow on tag v0.3.0). `com.switch406/switch406` still at 0.2.0 (HTTP/Ed25519 auth path — re-publish manually if desired)
+- Track 2 crawler plumbing DEPLOYED: `/robots.txt` + `/sitemap.xml` live in production (commit fc5d05a, fly deploy 2026-12-03). Remaining Track 2: /token/<chain>/<addr>, /arb, /docs/* pages not yet built
+- Still manual: mcp.so/submit (browser), Track 5 human launches (copy ready in profit-ops/distribution/launch-copy.md)
