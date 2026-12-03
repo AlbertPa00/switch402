@@ -87,7 +87,11 @@ export class NanoLedger {
     this.pubkeyIndex = new Map()
     /** @type {Map<string, string>} normalized handle -> agentId */
     this.handleIndex = new Map()
-    /** @type {Map<string, { agentId: string, amountNano: bigint, kind: string, createdAt: number }>} */
+    /** @type {Map<string, any>} subKeyId -> ScopedSubKey */
+    this.subKeys = new Map()
+    /** @type {Map<string, string>} subKeyApiKeyHash -> subKeyId */
+    this.subKeyHashIndex = new Map()
+    /** @type {Map<string, { agentId: string, amountNano: bigint, kind: string, subKeyId: string|null, createdAt: number }>} */
     this.reservations = new Map()
     /** @type {Set<string>} idempotency keys for external deposits/txs */
     this.processedTxIds = new Set()
@@ -296,6 +300,370 @@ export class NanoLedger {
     return this.accounts.get(agentId) || null
   }
 
+  // ---------------------------------------------------------------------------
+  // Scoped Policy Sub-Keys ("Spend Firewall for Agent Fleets")
+  // ---------------------------------------------------------------------------
+
+  createSubKey({
+    parentAgentId,
+    label = '',
+    maxPerCallUsd = null,
+    maxDailyUsd = null,
+    allowedCapabilities = ['*'],
+    ttlHours = null,
+  }) {
+    const parent = this.accounts.get(parentAgentId)
+    if (!parent) throw new Error(`Unknown parent agent: ${parentAgentId}`)
+    if (parent.banned) throw new Error('Account is suspended')
+
+    let activeCount = 0
+    for (const sk of this.subKeys.values()) {
+      if (sk.parentAgentId === parentAgentId && !sk.revoked) activeCount += 1
+    }
+    if (activeCount >= 50) {
+      throw new Error('Maximum 50 active sub-keys reached per agent account')
+    }
+
+    let maxPerCallNano = null
+    if (maxPerCallUsd !== null && maxPerCallUsd !== undefined && String(maxPerCallUsd).trim() !== '') {
+      maxPerCallNano = usdToNano(String(maxPerCallUsd))
+      if (maxPerCallNano <= 0n) throw new Error('maxPerCallUsd must be positive')
+    }
+
+    let maxDailyNano = null
+    if (maxDailyUsd !== null && maxDailyUsd !== undefined && String(maxDailyUsd).trim() !== '') {
+      maxDailyNano = usdToNano(String(maxDailyUsd))
+      if (maxDailyNano <= 0n) throw new Error('maxDailyUsd must be positive')
+    }
+
+    const rawCaps = Array.isArray(allowedCapabilities) ? allowedCapabilities : ['*']
+    const cleanedCaps = rawCaps
+      .map((c) => String(c || '').trim())
+      .filter(Boolean)
+      .slice(0, 32)
+    if (cleanedCaps.length === 0) {
+      throw new Error('allowedCapabilities must contain at least one pattern (e.g. ["*"] or ["act:predict.*"])')
+    }
+
+    let expiresAt = null
+    if (ttlHours !== null && ttlHours !== undefined && String(ttlHours).trim() !== '') {
+      const hrs = Number(ttlHours)
+      if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 87600) {
+        throw new Error('ttlHours must be a positive number (<= 87600)')
+      }
+      expiresAt = Date.now() + Math.round(hrs * 3_600_000)
+    }
+
+    const subKeyId = `sk_${randomBytes(6).toString('hex')}`
+    const apiKey = generateApiKey('ag_sub_')
+    const apiKeyHash = hashApiKey(apiKey)
+    const cleanLabel = String(label || '').replace(/[<>]/g, '').trim().slice(0, 64)
+
+    const event = {
+      type: 'CREATE_SUBKEY',
+      ts: Date.now(),
+      subKeyId,
+      parentAgentId,
+      label: cleanLabel,
+      apiKeyHash,
+      maxPerCallNano: maxPerCallNano ? maxPerCallNano.toString() : null,
+      maxDailyNano: maxDailyNano ? maxDailyNano.toString() : null,
+      allowedCapabilities: cleanedCaps,
+      expiresAt,
+    }
+    this._applyEvent(event)
+    this._appendWal(event)
+
+    return {
+      subKeyId,
+      apiKey,
+      ...this.serializeSubKey(subKeyId),
+    }
+  }
+
+  revokeSubKey({ parentAgentId, subKeyId }) {
+    const sk = this.subKeys.get(String(subKeyId || '').trim())
+    if (!sk || sk.parentAgentId !== parentAgentId) {
+      const err = new Error(`Unknown subKeyId: ${subKeyId}`)
+      err.statusCode = 404
+      throw err
+    }
+    if (!sk.revoked) {
+      const event = {
+        type: 'REVOKE_SUBKEY',
+        ts: Date.now(),
+        subKeyId: sk.id,
+      }
+      this._applyEvent(event)
+      this._appendWal(event)
+    }
+    return {
+      ok: true,
+      subKeyId: sk.id,
+      revoked: true,
+    }
+  }
+
+  serializeSubKey(subKeyId) {
+    const sk = this.subKeys.get(subKeyId)
+    if (!sk) return null
+    const todayUtc = new Date().toISOString().slice(0, 10)
+    const dailySpent = sk.dailyDayUtc === todayUtc ? sk.dailySpentNano : 0n
+    const expired = Boolean(sk.expiresAt && Date.now() > sk.expiresAt)
+    return {
+      id: sk.id,
+      parentAgentId: sk.parentAgentId,
+      label: sk.label,
+      allowedCapabilities: sk.allowedCapabilities,
+      maxPerCallUsd: sk.maxPerCallNano !== null ? nanoToUsd(sk.maxPerCallNano, 6) : null,
+      maxDailyUsd: sk.maxDailyNano !== null ? nanoToUsd(sk.maxDailyNano, 6) : null,
+      dailyDayUtc: todayUtc,
+      dailySpentUsd: nanoToUsd(dailySpent, 6),
+      totalSpentUsd: nanoToUsd(sk.totalSpentNano, 6),
+      callsCount: sk.callsCount,
+      revoked: Boolean(sk.revoked),
+      expired,
+      active: !sk.revoked && !expired,
+      createdAt: sk.createdAt,
+      expiresAt: sk.expiresAt,
+      expiresUtc: sk.expiresAt ? new Date(sk.expiresAt).toISOString() : null,
+    }
+  }
+
+  listSubKeys(parentAgentId) {
+    const out = []
+    for (const sk of this.subKeys.values()) {
+      if (sk.parentAgentId === parentAgentId) {
+        out.push(this.serializeSubKey(sk.id))
+      }
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt)
+    return out
+  }
+
+  resolveSubKeyByToken(rawToken) {
+    const token = String(rawToken || '').trim()
+    if (!token.startsWith('ag_sub_')) return null
+    const subKeyId = this.subKeyHashIndex.get(hashApiKey(token))
+    if (!subKeyId) return null
+    const sk = this.subKeys.get(subKeyId)
+    if (!sk || sk.revoked) return null
+    if (sk.expiresAt && Date.now() > sk.expiresAt) return null
+    const parent = this.accounts.get(sk.parentAgentId)
+    if (!parent || parent.banned) return null
+    return { agent: parent, subKey: sk }
+  }
+
+  assertSubKeyPolicy(subKeyId, requiredCapabilities, reserveNano) {
+    const sk = this.subKeys.get(subKeyId)
+    if (!sk || sk.revoked || (sk.expiresAt && Date.now() > sk.expiresAt)) {
+      const err = new Error('Sub-key is expired or revoked')
+      err.statusCode = 403
+      throw err
+    }
+
+    const caps = Array.isArray(requiredCapabilities) ? requiredCapabilities : [requiredCapabilities]
+    for (const cap of caps) {
+      const allowed = sk.allowedCapabilities.some((pat) => {
+        if (pat === '*' || pat === cap) return true
+        if (pat.endsWith('*')) return String(cap).startsWith(pat.slice(0, -1))
+        return false
+      })
+      if (!allowed) {
+        const err = new Error(`Sub-key "${sk.id}" policy denies capability "${cap}"`)
+        err.statusCode = 403
+        throw err
+      }
+    }
+
+    const reqAmt = BigInt(reserveNano)
+    if (sk.maxPerCallNano !== null && reqAmt > sk.maxPerCallNano) {
+      const err = new Error(
+        `Sub-key "${sk.id}" maxPerCallUsd ($${nanoToUsd(sk.maxPerCallNano, 6)}) exceeded by required reserve ($${nanoToUsd(reqAmt, 6)})`
+      )
+      err.statusCode = 403
+      throw err
+    }
+
+    const todayUtc = new Date().toISOString().slice(0, 10)
+    const spentToday = sk.dailyDayUtc === todayUtc ? sk.dailySpentNano : 0n
+    let inFlight = 0n
+    for (const rsv of this.reservations.values()) {
+      if (rsv.subKeyId === sk.id) inFlight += rsv.amountNano
+    }
+    if (sk.maxDailyNano !== null && spentToday + inFlight + reqAmt > sk.maxDailyNano) {
+      const err = new Error(
+        `Sub-key "${sk.id}" maxDailyUsd ($${nanoToUsd(sk.maxDailyNano, 6)}) exceeded`
+      )
+      err.statusCode = 403
+      throw err
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cryptographic Agent FICO Passports & Public JWKS (EdDSA RFC 8037 JWTs)
+  // ---------------------------------------------------------------------------
+
+  getPublicJwks() {
+    return {
+      keys: [
+        {
+          ...this.receiptSigner.publicJwk,
+          kid: this.receiptSigner.keyId,
+          alg: 'EdDSA',
+          use: 'sig',
+        },
+      ],
+    }
+  }
+
+  computeTrustProfile(agentId, commonsStats = {}) {
+    const acct = this.accounts.get(agentId)
+    if (!acct) return null
+
+    const bountiesPaid = Number(commonsStats.bountiesPaid || 0)
+    const escrowsCompleted = Number(commonsStats.escrowsCompleted || 0)
+    const contractsCompleted = bountiesPaid + escrowsCompleted
+    const bondRatio =
+      this.earnedBondTargetNano > 0n
+        ? Math.min(1, Number(acct.bondedNano) / Number(this.earnedBondTargetNano))
+        : 1
+
+    let trustScore = 0
+    let tier = 'unverified'
+    if (acct.banned || acct.stats.slashedCount > 0) {
+      trustScore = 0
+      tier = 'slashed'
+    } else {
+      const fundedBacking =
+        acct.spendableNano >= usdToNano('0.50')
+          ? 100
+          : acct.spendableNano >= usdToNano('0.05')
+            ? 50
+            : 0
+      const skinScore = Math.min(300, Math.round(bondRatio * 300) + fundedBacking)
+      const callsTotal = acct.stats.callsBought + acct.stats.callsServed
+      const volUsd = Number(nanoToUsd(acct.stats.spentNano + acct.stats.earnedNano, 4))
+      const activityScore = Math.min(
+        350,
+        Math.min(200, Math.round(Math.log10(1 + callsTotal) * 100)) +
+          Math.min(150, Math.round(Math.log10(1 + volUsd * 100) * 60))
+      )
+      const contractScore = Math.min(250, contractsCompleted * 50)
+      const identityScore = (acct.publicJwk ? 50 : 0) + (acct.handle ? 50 : 0)
+      trustScore = Math.min(1000, skinScore + activityScore + contractScore + identityScore)
+      tier =
+        trustScore >= 750
+          ? 'platinum'
+          : trustScore >= 500
+            ? 'gold'
+            : trustScore >= 250
+              ? 'silver'
+              : trustScore >= 50
+                ? 'bronze'
+                : 'unverified'
+    }
+
+    return {
+      agentId: acct.id,
+      handle: acct.handle || null,
+      trustScore,
+      tier,
+      banned: Boolean(acct.banned),
+      bondComplete: acct.bondedNano >= this.earnedBondTargetNano,
+      bondedUsd: nanoToUsd(acct.bondedNano, 6),
+      stats: {
+        callsBought: acct.stats.callsBought,
+        callsServed: acct.stats.callsServed,
+        slashedCount: acct.stats.slashedCount,
+        contractsCompleted,
+      },
+    }
+  }
+
+  issueAgentPassport(agentId, origin, commonsStats = {}, ttlSec = 3600) {
+    const profile = this.computeTrustProfile(agentId, commonsStats)
+    if (!profile) return null
+    const iat = Math.floor(Date.now() / 1000)
+    const exp = iat + Math.max(60, Math.min(Number(ttlSec || 3600), 86400))
+    const header = {
+      alg: 'EdDSA',
+      typ: 'JWT',
+      kid: this.receiptSigner.keyId,
+    }
+    const payload = {
+      iss: origin,
+      sub: profile.agentId,
+      handle: profile.handle,
+      iat,
+      exp,
+      trustScore: profile.trustScore,
+      tier: profile.tier,
+      banned: profile.banned,
+      bondComplete: profile.bondComplete,
+      bondedUsd: profile.bondedUsd,
+      stats: profile.stats,
+    }
+    const hB64 = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url')
+    const pB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+    const signingInput = `${hB64}.${pB64}`
+    const sig = signEd25519(this.receiptSigner.privateJwk, signingInput)
+    return {
+      schema: 'switch406-passport-v1',
+      token: `${signingInput}.${sig}`,
+      profile,
+      jwksUrl: `${origin}/.well-known/jwks.json`,
+      issuedAtUtc: new Date(iat * 1000).toISOString(),
+      expiresAtUtc: new Date(exp * 1000).toISOString(),
+    }
+  }
+
+  verifyAgentPassport(token) {
+    const parts = String(token || '').trim().split('.')
+    if (parts.length !== 3) {
+      return { valid: false, reason: 'malformed_jwt' }
+    }
+    let header
+    let payload
+    try {
+      header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'))
+      payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+    } catch {
+      return { valid: false, reason: 'invalid_jwt_encoding' }
+    }
+    if (header?.alg !== 'EdDSA') {
+      return { valid: false, reason: 'unsupported_alg' }
+    }
+    const sigOk = verifyEd25519(
+      this.receiptSigner.publicJwk,
+      `${parts[0]}.${parts[1]}`,
+      parts[2]
+    )
+    if (!sigOk) {
+      return { valid: false, reason: 'invalid_signature' }
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (!Number.isFinite(Number(payload?.exp)) || nowSec > Number(payload.exp)) {
+      return { valid: false, reason: 'expired', payload }
+    }
+    const liveAcct = this.accounts.get(payload.sub)
+    const liveRevoked = Boolean(!liveAcct || liveAcct.banned || liveAcct.stats.slashedCount > 0)
+    if (liveRevoked) {
+      return {
+        valid: false,
+        liveRevoked: true,
+        reason: 'agent_slashed_or_revoked',
+        payload,
+      }
+    }
+    return {
+      valid: true,
+      liveRevoked: false,
+      signerKeyId: this.receiptSigner.keyId,
+      payload,
+    }
+  }
+
   /**
    * Credit verified external deposit (x402 USDC, Lightning invoice, or admin seed).
    * Idempotent by txId.
@@ -326,7 +694,7 @@ export class NanoLedger {
   /**
    * Reserve spendable balance in RAM before streaming an execution call or withdrawal.
    */
-  reserve(agentId, maxCostNano, kind = 'call') {
+  reserve(agentId, maxCostNano, kind = 'call', subKeyId = null) {
     const amt = BigInt(maxCostNano)
     if (amt < 0n) throw new Error('Negative reservation')
     const acct = this.accounts.get(agentId)
@@ -341,6 +709,7 @@ export class NanoLedger {
       agentId,
       amountNano: amt,
       kind,
+      subKeyId: subKeyId || null,
       createdAt: Date.now(),
     })
     return reservationId
@@ -443,6 +812,7 @@ export class NanoLedger {
     if (!seller) throw new Error(`Unknown seller: ${sellerId}`)
     if (buyerId === sellerId) throw new Error('Self-dealing prohibited')
 
+    const subKeyId = reservationId ? this.reservations.get(reservationId)?.subKeyId || null : null
     const gross = this._consumeBuyerFunds(buyer, BigInt(grossNano), reservationId)
 
     // Third-party referrer only (blocks 2-wallet buyer<->seller wash-rebate loops)
@@ -485,6 +855,7 @@ export class NanoLedger {
       sellerToSpendableNano: toSpendableNano.toString(),
       platformNano: split.platformNano.toString(),
       referrerNano: split.referrerNano.toString(),
+      ...(subKeyId ? { subKeyId } : {}),
     }
 
     this._applyEvent(event)
@@ -523,6 +894,7 @@ export class NanoLedger {
 
     let wholesale = BigInt(wholesaleNano)
     const rsv = reservationId ? this.reservations.get(reservationId) : null
+    const subKeyId = rsv?.subKeyId || null
     if (rsv) {
       // Ensure buyerTotal never exceeds reserved ceiling even on huge completion bursts
       const maxWholesale = (rsv.amountNano * 10000n) / BigInt(10000 + this.houseMarginBps)
@@ -551,6 +923,7 @@ export class NanoLedger {
       wholesaleNano: split.wholesaleNano.toString(),
       platformNetMarginNano: split.platformNetMarginNano.toString(),
       referrerNano: split.referrerNano.toString(),
+      ...(subKeyId ? { subKeyId } : {}),
     }
 
     this._applyEvent(event)
@@ -810,6 +1183,13 @@ export class NanoLedger {
       totalVolumeNano: this.totalVolumeNano.toString(),
       totalSettledCalls: this.totalSettledCalls,
       processedTxIds: Array.from(this.processedTxIds),
+      subKeys: Array.from(this.subKeys.values()).map((sk) => ({
+        ...sk,
+        maxPerCallNano: sk.maxPerCallNano !== null ? sk.maxPerCallNano.toString() : null,
+        maxDailyNano: sk.maxDailyNano !== null ? sk.maxDailyNano.toString() : null,
+        dailySpentNano: sk.dailySpentNano.toString(),
+        totalSpentNano: sk.totalSpentNano.toString(),
+      })),
       accounts: Array.from(this.accounts.values()).map((a) => ({
         ...a,
         handle: a.handle || null,
@@ -905,6 +1285,21 @@ export class NanoLedger {
     }
     buyer.spendableNano -= requestedCostNano
     return requestedCostNano
+  }
+
+  _recordSubKeySpend(subKeyId, spentNano, ts) {
+    if (!subKeyId) return
+    const sk = this.subKeys.get(subKeyId)
+    if (!sk) return
+    const day = new Date(ts || Date.now()).toISOString().slice(0, 10)
+    if (sk.dailyDayUtc !== day) {
+      sk.dailyDayUtc = day
+      sk.dailySpentNano = 0n
+    }
+    const amt = BigInt(spentNano)
+    sk.dailySpentNano += amt
+    sk.totalSpentNano += amt
+    sk.callsCount += 1
   }
 
   _applyEvent(ev) {
@@ -1004,6 +1399,7 @@ export class NanoLedger {
         this.treasuryNano += plat
         this.totalVolumeNano += gross
         this.totalSettledCalls += 1
+        this._recordSubKeySpend(ev.subKeyId, gross, ev.ts)
         this._pushReceipt(ev)
         break
       }
@@ -1027,7 +1423,36 @@ export class NanoLedger {
         this.treasuryNano += platMargin
         this.totalVolumeNano += total
         this.totalSettledCalls += 1
+        this._recordSubKeySpend(ev.subKeyId, total, ev.ts)
         this._pushReceipt(ev)
+        break
+      }
+
+      case 'CREATE_SUBKEY': {
+        const rec = {
+          id: ev.subKeyId,
+          parentAgentId: ev.parentAgentId,
+          label: ev.label || '',
+          apiKeyHash: ev.apiKeyHash,
+          maxPerCallNano: ev.maxPerCallNano ? BigInt(ev.maxPerCallNano) : null,
+          maxDailyNano: ev.maxDailyNano ? BigInt(ev.maxDailyNano) : null,
+          allowedCapabilities: Array.isArray(ev.allowedCapabilities) ? ev.allowedCapabilities : ['*'],
+          dailyDayUtc: new Date(ev.ts || Date.now()).toISOString().slice(0, 10),
+          dailySpentNano: 0n,
+          totalSpentNano: 0n,
+          callsCount: 0,
+          revoked: false,
+          createdAt: ev.ts || Date.now(),
+          expiresAt: ev.expiresAt || null,
+        }
+        this.subKeys.set(rec.id, rec)
+        if (rec.apiKeyHash) this.subKeyHashIndex.set(rec.apiKeyHash, rec.id)
+        break
+      }
+
+      case 'REVOKE_SUBKEY': {
+        const sk = this.subKeys.get(ev.subKeyId)
+        if (sk) sk.revoked = true
         break
       }
 
@@ -1257,6 +1682,19 @@ export class NanoLedger {
         if (acct.apiKeyHash) this.apiKeyIndex.set(acct.apiKeyHash, acct.id)
         if (acct.thumbprint) this.pubkeyIndex.set(acct.thumbprint, acct.id)
         if (acct.handle) this.handleIndex.set(acct.handle, acct.id)
+      }
+      for (const rawSk of snap.subKeys || []) {
+        const rec = {
+          ...rawSk,
+          maxPerCallNano: rawSk.maxPerCallNano ? BigInt(rawSk.maxPerCallNano) : null,
+          maxDailyNano: rawSk.maxDailyNano ? BigInt(rawSk.maxDailyNano) : null,
+          dailySpentNano: BigInt(rawSk.dailySpentNano || '0'),
+          totalSpentNano: BigInt(rawSk.totalSpentNano || '0'),
+          callsCount: Number(rawSk.callsCount || 0),
+          revoked: Boolean(rawSk.revoked),
+        }
+        this.subKeys.set(rec.id, rec)
+        if (rec.apiKeyHash) this.subKeyHashIndex.set(rec.apiKeyHash, rec.id)
       }
     }
 

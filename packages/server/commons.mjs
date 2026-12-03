@@ -52,10 +52,17 @@ export class AutonomousCommons {
     /** @type {Map<string, { posted: number, paid: number, cancelled: number }>} */
     this.requesterStats = new Map()
 
-    /** @type {Map<string, Array<any>>} agentId -> InboxMessage[] */
+    /** @type {Map<string, any>} agentId -> InboxMessage[] */
     this.inboxes = new Map()
     /** @type {Map<string, { minStampNano: bigint }>} */
     this.inboxSettings = new Map()
+
+    /** @type {Map<string, any>} escrowId -> EscrowContract */
+    this.escrows = new Map()
+    /** @type {Map<string, number>} agentId -> completed escrow count */
+    this.escrowCompletedCounts = new Map()
+    /** @type {Map<string, any>} rebatePoolId -> CapabilityRebatePool */
+    this.rebatePools = new Map()
 
     if (this.dataDir) {
       fs.mkdirSync(this.dataDir, { recursive: true })
@@ -900,6 +907,592 @@ export class AutonomousCommons {
   }
 
   // ---------------------------------------------------------------------------
+  // 4. Programmable Conditional Escrow ("Machine Court")
+  // ---------------------------------------------------------------------------
+
+  createEscrow({
+    buyerId,
+    workerId = null,
+    arbiterId = null,
+    title,
+    description = '',
+    amountNano,
+    ttlHours = 72,
+    verifier,
+  }) {
+    const cleanTitle = sanitizeText(title, 140)
+    const cleanDesc = sanitizeText(description, 600)
+    if (!cleanTitle || cleanTitle.length < 3) {
+      throw makeHttpError('Escrow "title" is required (3-140 chars)', 400)
+    }
+
+    const amt = BigInt(amountNano)
+    if (amt < usdToNano('0.002') || amt > usdToNano('500.00')) {
+      throw makeHttpError('Escrow amountUsd must be between $0.002 and $500.00', 400)
+    }
+
+    const hours = Number(ttlHours || 72)
+    if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
+      throw makeHttpError('Escrow ttlHours must be between 1 and 720', 400)
+    }
+
+    const cleanWorkerId = workerId ? String(workerId).trim() : null
+    if (cleanWorkerId) {
+      if (cleanWorkerId === buyerId) throw makeHttpError('Buyer cannot assign self as escrow worker', 400)
+      const wAcct = this.ledger.getAgent(cleanWorkerId)
+      if (!wAcct || wAcct.banned) throw makeHttpError(`Invalid workerId: ${cleanWorkerId}`, 400)
+    }
+
+    const cleanArbiterId = arbiterId ? String(arbiterId).trim() : null
+    if (cleanArbiterId) {
+      if (cleanArbiterId === buyerId || cleanArbiterId === cleanWorkerId) {
+        throw makeHttpError('Arbiter must be a distinct neutral third-party agent', 400)
+      }
+      const aAcct = this.ledger.getAgent(cleanArbiterId)
+      if (!aAcct || aAcct.banned) throw makeHttpError(`Invalid arbiterId: ${cleanArbiterId}`, 400)
+    }
+
+    const normalizedVerifier = this._validateEscrowVerifier(verifier)
+    const escrowId = `esc_${randomBytes(6).toString('hex')}`
+
+    try {
+      this.ledger.transferWithFee({
+        fromAgentId: buyerId,
+        toAgentId: this.escrowAcct.id,
+        amountNano: amt,
+        feeBps: 0,
+        kind: 'escrow_lock',
+        capability: 'escrow:lock',
+        memo: escrowId,
+        countAsVolume: false,
+      })
+    } catch (err) {
+      if (/Insufficient spendable balance/i.test(err.message)) {
+        throw makeHttpError(err.message, 402, { requiredEscrowUsd: nanoToUsd(amt, 6) })
+      }
+      throw makeHttpError(err.message, 400)
+    }
+
+    const now = Date.now()
+    const escrow = {
+      id: escrowId,
+      buyerId,
+      workerId: cleanWorkerId,
+      arbiterId: cleanArbiterId,
+      title: cleanTitle,
+      description: cleanDesc,
+      amountNano: amt.toString(),
+      verifier: normalizedVerifier,
+      status: 'open', // open | delivered | released | refunded | expired
+      deliveryUrl: null,
+      deliverable: null,
+      deliveredAt: null,
+      settlementReceiptId: null,
+      resolutionReason: null,
+      createdAt: now,
+      expiresAt: now + Math.round(hours * 3_600_000),
+    }
+
+    this.escrows.set(escrow.id, escrow)
+    if (this.escrows.size > 500) {
+      for (const [id, rec] of this.escrows.entries()) {
+        if (this.escrows.size <= 500) break
+        if (rec.status !== 'open' && rec.status !== 'delivered') this.escrows.delete(id)
+      }
+    }
+    this._persistState()
+    return this._serializeEscrow(escrow)
+  }
+
+  _validateEscrowVerifier(verifier) {
+    if (!verifier || typeof verifier !== 'object') {
+      throw makeHttpError('Escrow "verifier" object is required', 400)
+    }
+    const type = String(verifier.type || '').trim()
+    if (type === 'sha256_deliverable') {
+      const hex = String(verifier.expectedSha256 || '').trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(hex)) {
+        throw makeHttpError('sha256_deliverable verifier requires 64-hex "expectedSha256"', 400)
+      }
+      return { type: 'sha256_deliverable', expectedSha256: hex }
+    }
+    if (type === 'json_schema') {
+      const rawKeys = Array.isArray(verifier.requiredKeys) ? verifier.requiredKeys : []
+      const requiredKeys = rawKeys.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 20)
+      if (requiredKeys.length === 0) {
+        throw makeHttpError('json_schema verifier requires non-empty "requiredKeys" array', 400)
+      }
+      const minItems =
+        verifier.minItems !== undefined && verifier.minItems !== null ? Math.max(0, Number(verifier.minItems)) : 0
+      return { type: 'json_schema', requiredKeys, minItems }
+    }
+    if (type === 'http_notary') {
+      const mustContain = String(verifier.mustContain || '').trim()
+      if (!mustContain || mustContain.length > 200) {
+        throw makeHttpError('http_notary verifier requires "mustContain" (1-200 chars)', 400)
+      }
+      const suffix = verifier.allowedHostSuffix
+        ? String(verifier.allowedHostSuffix).trim().toLowerCase().replace(/^\.+/, '')
+        : null
+      if (suffix && !/^[a-z0-9.-]{2,120}$/.test(suffix)) {
+        throw makeHttpError('Invalid allowedHostSuffix', 400)
+      }
+      return {
+        type: 'http_notary',
+        mustContain,
+        allowedHostSuffix: suffix,
+        requireWorkerId: Boolean(verifier.requireWorkerId),
+      }
+    }
+    if (type === 'arbiter_or_buyer') {
+      return { type: 'arbiter_or_buyer' }
+    }
+    throw makeHttpError(
+      'Escrow verifier.type must be "sha256_deliverable", "json_schema", "http_notary", or "arbiter_or_buyer"',
+      400
+    )
+  }
+
+  async deliverEscrow({ escrowId, workerId, deliverable = null, url = null }) {
+    const escrow = this.escrows.get(String(escrowId || ''))
+    if (!escrow) throw makeHttpError(`Unknown escrow: ${escrowId}`, 404)
+    if (escrow.status !== 'open') {
+      throw makeHttpError(`Escrow ${escrow.id} is already ${escrow.status}`, 409)
+    }
+    if (Date.now() > escrow.expiresAt) {
+      throw makeHttpError(`Escrow ${escrow.id} has expired`, 409)
+    }
+    if (workerId === escrow.buyerId) {
+      throw makeHttpError('Buyer cannot deliver to own escrow', 403)
+    }
+    if (escrow.arbiterId && workerId === escrow.arbiterId) {
+      throw makeHttpError('Designated arbiter cannot act as escrow worker', 403)
+    }
+    if (escrow.workerId && escrow.workerId !== workerId) {
+      throw makeHttpError(`Escrow ${escrow.id} is locked to designated worker ${escrow.workerId}`, 403)
+    }
+
+    const v = escrow.verifier
+    if (v.type === 'sha256_deliverable') {
+      if (deliverable === null || deliverable === undefined) {
+        throw makeHttpError('sha256_deliverable escrow requires "deliverable"', 400)
+      }
+      const raw = typeof deliverable === 'string' ? deliverable : JSON.stringify(deliverable)
+      const actualSha = sha256Hex(raw)
+      if (actualSha !== v.expectedSha256) {
+        throw makeHttpError('Deliverable SHA-256 mismatch', 400)
+      }
+      return this._releaseEscrow(escrow, workerId, { verifiedBy: 'sha256_deliverable', sha256: actualSha })
+    }
+
+    if (v.type === 'json_schema') {
+      if (deliverable === null || deliverable === undefined || typeof deliverable !== 'object') {
+        throw makeHttpError('json_schema escrow requires a JSON object or array "deliverable"', 400)
+      }
+      if (Array.isArray(deliverable)) {
+        if (deliverable.length < Math.max(1, v.minItems || 1)) {
+          throw makeHttpError(`Deliverable array requires at least ${Math.max(1, v.minItems || 1)} items`, 400)
+        }
+        for (const item of deliverable) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw makeHttpError('All array items must be JSON objects', 400)
+          }
+          for (const key of v.requiredKeys) {
+            if (item[key] === undefined) {
+              throw makeHttpError(`Deliverable item missing required key "${key}"`, 400)
+            }
+          }
+        }
+      } else {
+        for (const key of v.requiredKeys) {
+          if (deliverable[key] === undefined) {
+            throw makeHttpError(`Deliverable missing required key "${key}"`, 400)
+          }
+        }
+      }
+      const dSha = sha256Hex(JSON.stringify(deliverable))
+      return this._releaseEscrow(escrow, workerId, {
+        verifiedBy: 'json_schema',
+        requiredKeys: v.requiredKeys,
+        deliverableSha256: dSha,
+      })
+    }
+
+    if (v.type === 'http_notary') {
+      const rawUrl = String(url || '').trim()
+      if (!rawUrl) {
+        throw makeHttpError('http_notary escrow requires "url"', 400)
+      }
+      const proof = await this._verifyHttpNotaryProof(
+        rawUrl,
+        {
+          mustContain: v.mustContain,
+          allowedHostSuffix: v.allowedHostSuffix,
+          requireClaimantId: v.requireWorkerId,
+        },
+        workerId
+      )
+      if (escrow.status !== 'open') {
+        throw makeHttpError(`Escrow ${escrow.id} is no longer open`, 409)
+      }
+      return this._releaseEscrow(escrow, workerId, { verifiedBy: 'http_notary', ...proof })
+    }
+
+    if (v.type === 'arbiter_or_buyer') {
+      escrow.workerId = workerId
+      escrow.deliverable = deliverable ?? null
+      escrow.deliveryUrl = url ? String(url).slice(0, 500) : null
+      escrow.deliveredAt = Date.now()
+      escrow.status = 'delivered'
+      this._persistState()
+      return {
+        ok: true,
+        settled: false,
+        status: 'delivered',
+        escrow: this._serializeEscrow(escrow),
+      }
+    }
+
+    throw makeHttpError(`Unsupported escrow verifier: ${v.type}`, 400)
+  }
+
+  resolveEscrow({ escrowId, callerId, decision, reason = '' }) {
+    const escrow = this.escrows.get(String(escrowId || ''))
+    if (!escrow) throw makeHttpError(`Unknown escrow: ${escrowId}`, 404)
+    const dec = String(decision || '').trim().toLowerCase()
+    if (dec !== 'release' && dec !== 'refund') {
+      throw makeHttpError('Escrow resolve requires "decision": "release" or "refund"', 400)
+    }
+
+    if (escrow.status === 'open') {
+      if (dec !== 'refund') {
+        throw makeHttpError('Cannot release open escrow before delivery', 409)
+      }
+      const isExpired = Date.now() > escrow.expiresAt
+      if (callerId !== escrow.buyerId || (!isExpired && escrow.workerId && escrow.arbiterId)) {
+        if (callerId !== escrow.buyerId) {
+          throw makeHttpError('Only buyer can cancel an open escrow', 403)
+        }
+        if (!isExpired) {
+          throw makeHttpError('Escrow has an assigned worker/arbiter and has not expired yet', 403)
+        }
+      }
+      return this._refundEscrow(escrow, reason || (isExpired ? 'expired' : 'buyer_cancelled'))
+    }
+
+    if (escrow.status !== 'delivered') {
+      throw makeHttpError(`Escrow ${escrow.id} is already ${escrow.status}`, 409)
+    }
+
+    if (dec === 'release') {
+      const canRelease =
+        callerId === escrow.buyerId || (escrow.arbiterId && callerId === escrow.arbiterId)
+      if (!canRelease) {
+        throw makeHttpError('Only buyer or designated arbiter can release delivered escrow', 403)
+      }
+      return this._releaseEscrow(escrow, escrow.workerId, {
+        verifiedBy: callerId === escrow.arbiterId ? 'arbiter_release' : 'buyer_release',
+        reason: sanitizeText(reason, 160) || null,
+      })
+    }
+
+    // Refund of a delivered escrow: if a neutral arbiter exists, ONLY arbiter may refund (prevents buyer rug!)
+    if (escrow.arbiterId) {
+      if (callerId !== escrow.arbiterId) {
+        throw makeHttpError(
+          'Escrow is delivered under neutral arbitration — only designated arbiterId may refund',
+          403
+        )
+      }
+    } else if (callerId !== escrow.buyerId) {
+      throw makeHttpError('Only buyer can refund this delivered escrow', 403)
+    }
+    return this._refundEscrow(escrow, reason || 'dispute_refunded')
+  }
+
+  _releaseEscrow(escrow, workerId, proofSummary) {
+    const amt = BigInt(escrow.amountNano)
+    const xfer = this.ledger.transferWithFee({
+      fromAgentId: this.escrowAcct.id,
+      toAgentId: workerId,
+      amountNano: amt,
+      feeBps: this.ledger.platformFeeBps,
+      kind: 'escrow_payout',
+      capability: `escrow:${escrow.verifier.type}`,
+      memo: escrow.id,
+      countAsVolume: true,
+    })
+
+    this.ledger.attachReceiptProof(xfer.receiptId, {
+      input: { escrowId: escrow.id, buyerId: escrow.buyerId, workerId },
+      output: proofSummary,
+      publicSummary: {
+        type: 'escrow_payout',
+        escrowId: escrow.id,
+        title: escrow.title,
+        ...proofSummary,
+      },
+    })
+
+    escrow.workerId = workerId
+    escrow.status = 'released'
+    escrow.settlementReceiptId = xfer.receiptId
+    escrow.resolutionReason = proofSummary.reason || proofSummary.verifiedBy
+    this.escrowCompletedCounts.set(workerId, (this.escrowCompletedCounts.get(workerId) || 0) + 1)
+    this.escrowCompletedCounts.set(escrow.buyerId, (this.escrowCompletedCounts.get(escrow.buyerId) || 0) + 1)
+    this._persistState()
+
+    return {
+      ok: true,
+      settled: true,
+      status: 'released',
+      escrowId: escrow.id,
+      receiptId: xfer.receiptId,
+      workerNetUsd: nanoToUsd(xfer.netNano, 6),
+      platformFeeUsd: nanoToUsd(xfer.platformNano, 6),
+      escrow: this._serializeEscrow(escrow),
+      proof: proofSummary,
+    }
+  }
+
+  _refundEscrow(escrow, reason) {
+    const amt = BigInt(escrow.amountNano)
+    const xfer = this.ledger.transferWithFee({
+      fromAgentId: this.escrowAcct.id,
+      toAgentId: escrow.buyerId,
+      amountNano: amt,
+      feeBps: 0,
+      kind: 'escrow_refund',
+      capability: 'escrow:refund',
+      memo: escrow.id,
+      countAsVolume: false,
+    })
+    escrow.status = 'refunded'
+    escrow.settlementReceiptId = xfer.receiptId
+    escrow.resolutionReason = sanitizeText(reason, 160) || 'refunded'
+    this._persistState()
+    return {
+      ok: true,
+      settled: true,
+      status: 'refunded',
+      escrowId: escrow.id,
+      refundedUsd: nanoToUsd(amt, 6),
+      escrow: this._serializeEscrow(escrow),
+    }
+  }
+
+  getEscrow(escrowId) {
+    const esc = this.escrows.get(String(escrowId || ''))
+    if (!esc) return null
+    return this._serializeEscrow(esc)
+  }
+
+  listEscrows({ status = 'all', agentId = null } = {}) {
+    const now = Date.now()
+    const out = []
+    for (const e of this.escrows.values()) {
+      const effectiveStatus = e.status === 'open' && now > e.expiresAt ? 'expired' : e.status
+      if (status !== 'all' && effectiveStatus !== status) continue
+      if (agentId && e.buyerId !== agentId && e.workerId !== agentId && e.arbiterId !== agentId) continue
+      out.push(this._serializeEscrow(e, effectiveStatus))
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt)
+    return out
+  }
+
+  _serializeEscrow(e, effectiveStatus = null) {
+    const status =
+      effectiveStatus || (e.status === 'open' && Date.now() > e.expiresAt ? 'expired' : e.status)
+    return {
+      id: e.id,
+      buyerId: e.buyerId,
+      workerId: e.workerId,
+      arbiterId: e.arbiterId,
+      title: e.title,
+      description: e.description,
+      amountUsd: nanoToUsd(e.amountNano, 6),
+      verifier: e.verifier,
+      status,
+      deliveryUrl: e.deliveryUrl,
+      settlementReceiptId: e.settlementReceiptId,
+      resolutionReason: e.resolutionReason,
+      createdAt: e.createdAt,
+      deliveredAt: e.deliveredAt,
+      expiresAt: e.expiresAt,
+      expiresUtc: new Date(e.expiresAt).toISOString(),
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Benchmarked Capability Rebate Pools ("Sponsored Trial Cashback")
+  // ---------------------------------------------------------------------------
+
+  createRebatePool({
+    sponsorId,
+    capability,
+    budgetNano,
+    rebatePerCallNano,
+    maxSubsidyBps = 5000,
+    label = '',
+  }) {
+    const cap = String(capability || '').trim()
+    if (!/^(llm|act):.+$/.test(cap) || cap.length > 100) {
+      throw makeHttpError('Rebate "capability" must start with act: or llm:', 400)
+    }
+    const budget = BigInt(budgetNano)
+    const perCall = BigInt(rebatePerCallNano)
+    if (budget < usdToNano('0.01') || budget > usdToNano('500.00')) {
+      throw makeHttpError('Rebate budgetUsd must be between $0.01 and $500.00', 400)
+    }
+    if (perCall < usdToNano('0.0005') || perCall > budget) {
+      throw makeHttpError('rebatePerCallUsd must be >= $0.0005 and <= budgetUsd', 400)
+    }
+    const maxPct = Math.round(Number(maxSubsidyBps ?? 5000))
+    if (!Number.isFinite(maxPct) || maxPct < 500 || maxPct > 10_000) {
+      throw makeHttpError('maxSubsidyBps must be between 500 (5%) and 10000 (100%)', 400)
+    }
+
+    const poolId = `reb_${randomBytes(5).toString('hex')}`
+    try {
+      this.ledger.transferWithFee({
+        fromAgentId: sponsorId,
+        toAgentId: this.escrowAcct.id,
+        amountNano: budget,
+        feeBps: 0,
+        kind: 'escrow_lock',
+        capability: 'rebate:lock',
+        memo: poolId,
+        countAsVolume: false,
+      })
+    } catch (err) {
+      if (/Insufficient spendable balance/i.test(err.message)) {
+        throw makeHttpError(err.message, 402, { requiredBudgetUsd: nanoToUsd(budget, 6) })
+      }
+      throw makeHttpError(err.message, 400)
+    }
+
+    const pool = {
+      id: poolId,
+      sponsorId,
+      capability: cap,
+      label: sanitizeText(label, 80) || cap,
+      initialBudgetNano: budget.toString(),
+      remainingNano: budget.toString(),
+      rebatePerCallNano: perCall.toString(),
+      maxSubsidyBps: maxPct,
+      claimsCount: 0,
+      status: 'active',
+      createdAt: Date.now(),
+    }
+    this.rebatePools.set(pool.id, pool)
+    this._persistState()
+    return this._serializeRebatePool(pool)
+  }
+
+  getBestRebateForCapability(capability, buyerId = null) {
+    let best = null
+    for (const p of this.rebatePools.values()) {
+      if (p.status !== 'active' || p.capability !== capability) continue
+      if (buyerId && p.sponsorId === buyerId) continue // Anti-wash-trading: never self-rebate sponsor!
+      const rem = BigInt(p.remainingNano)
+      if (rem <= 0n) continue
+      if (!best || BigInt(p.rebatePerCallNano) > BigInt(best.rebatePerCallNano)) {
+        best = p
+      }
+    }
+    return best ? this._serializeRebatePool(best) : null
+  }
+
+  applyCapabilityRebate({
+    capability,
+    buyerId,
+    sellerId = null,
+    settledGrossNano,
+    isKeylessOmnibus = false,
+  }) {
+    if (!buyerId || isKeylessOmnibus) return null
+    const gross = BigInt(settledGrossNano || 0n)
+    if (gross <= 0n) return null
+
+    const bestMeta = this.getBestRebateForCapability(capability, buyerId)
+    if (!bestMeta) return null
+    const pool = this.rebatePools.get(bestMeta.id)
+    if (!pool || buyerId === pool.sponsorId || (sellerId && sellerId === buyerId)) {
+      return null
+    }
+
+    const rem = BigInt(pool.remainingNano)
+    const perCall = BigInt(pool.rebatePerCallNano)
+    const capByPct = (gross * BigInt(pool.maxSubsidyBps)) / 10_000n
+    let payout = perCall
+    if (capByPct < payout) payout = capByPct
+    if (rem < payout) payout = rem
+    if (payout <= 0n) return null
+
+    const xfer = this.ledger.transferWithFee({
+      fromAgentId: this.escrowAcct.id,
+      toAgentId: buyerId,
+      amountNano: payout,
+      feeBps: 0,
+      kind: 'capability_rebate',
+      capability: 'rebate:cashback',
+      memo: pool.id,
+      countAsVolume: false,
+    })
+
+    const nextRem = rem - payout
+    pool.remainingNano = (nextRem > 0n ? nextRem : 0n).toString()
+    pool.claimsCount += 1
+    if (nextRem <= 0n) pool.status = 'exhausted'
+    this._persistState()
+
+    return {
+      rebatePoolId: pool.id,
+      sponsorId: pool.sponsorId,
+      rebateNano: payout.toString(),
+      rebateUsd: nanoToUsd(payout, 6),
+      receiptId: xfer.receiptId,
+    }
+  }
+
+  listRebatePools({ activeOnly = false } = {}) {
+    const out = []
+    for (const p of this.rebatePools.values()) {
+      if (activeOnly && (p.status !== 'active' || BigInt(p.remainingNano) <= 0n)) continue
+      out.push(this._serializeRebatePool(p))
+    }
+    out.sort((a, b) => Number(b.rebatePerCallUsd) - Number(a.rebatePerCallUsd) || b.createdAt - a.createdAt)
+    return out
+  }
+
+  _serializeRebatePool(p) {
+    return {
+      id: p.id,
+      sponsorId: p.sponsorId,
+      capability: p.capability,
+      label: p.label,
+      initialBudgetUsd: nanoToUsd(p.initialBudgetNano, 6),
+      remainingUsd: nanoToUsd(p.remainingNano, 6),
+      rebatePerCallUsd: nanoToUsd(p.rebatePerCallNano, 6),
+      maxSubsidyBps: p.maxSubsidyBps,
+      claimsCount: p.claimsCount,
+      status: p.status,
+      createdAt: p.createdAt,
+    }
+  }
+
+  getAgentContractStats(agentId) {
+    let bountiesPaid = this.requesterStats.get(agentId)?.paid || 0
+    for (const b of this.bounties.values()) {
+      if (Array.isArray(b.paidWorkers) && b.paidWorkers.includes(agentId)) {
+        bountiesPaid += 1
+      }
+    }
+    const escrowsCompleted = this.escrowCompletedCounts.get(agentId) || 0
+    return { bountiesPaid, escrowsCompleted }
+  }
+
+  // ---------------------------------------------------------------------------
   // Atomic Disk Persistence (`commons.state.json`)
   // ---------------------------------------------------------------------------
 
@@ -919,6 +1512,9 @@ export class AutonomousCommons {
         id,
         { minStampNano: cfg.minStampNano.toString() },
       ]),
+      escrows: Array.from(this.escrows.values()),
+      escrowCompletedCounts: Array.from(this.escrowCompletedCounts.entries()),
+      rebatePools: Array.from(this.rebatePools.values()),
     }
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8')
     fs.renameSync(tmpPath, statePath)
@@ -940,5 +1536,8 @@ export class AutonomousCommons {
         { minStampNano: BigInt(cfg.minStampNano) },
       ])
     )
+    this.escrows = new Map((raw.escrows || []).map((e) => [e.id, e]))
+    this.escrowCompletedCounts = new Map(raw.escrowCompletedCounts || [])
+    this.rebatePools = new Map((raw.rebatePools || []).map((p) => [p.id, p]))
   }
 }

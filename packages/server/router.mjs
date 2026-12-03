@@ -1267,6 +1267,145 @@ export class SellerRouter {
     return list
   }
 
+  /**
+   * Real-time Intent Reverse-Auction Ranker:
+   * evaluates P2P + Creator + House capabilities matching `intent` / `capability`,
+   * prices in live sponsored rebate subsidies, filters by maxBudgetUsd & maxLatencyMs,
+   * and ranks by utilityScore = (relevance * emaSuccess^2) / (effectiveUsd + 0.0005) / (1 + latency/2500).
+   */
+  rankIntentCandidates({
+    intent = '',
+    capability = '',
+    maxBudgetUsd = Infinity,
+    maxLatencyMs = 15_000,
+    excludeAgentId = null,
+    commons = null,
+    input = {},
+  } = {}) {
+    const cleanCap = String(capability || '').trim()
+    const normalizedReqCap = cleanCap
+      ? cleanCap.startsWith('act:') || cleanCap.startsWith('llm:')
+        ? cleanCap
+        : `act:${cleanCap}`
+      : ''
+    const rawIntent = String(intent || '').toLowerCase()
+    const tokens = rawIntent
+      .split(/[^a-z0-9_@.-]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2)
+
+    const INTENT_SYNONYMS = {
+      'act:predict.arb_scan': ['polymarket', 'kalshi', 'prediction', 'arb', 'arbitrage', 'odds', 'spread', 'event'],
+      'act:chain.alpha_scan': ['alpha', 'token', 'rug', 'honeypot', 'dex', 'contract', 'solana', 'erc20', 'security', 'holders'],
+      'act:chain.token_report': ['base', 'token', 'rug', 'report', 'security'],
+      'act:web.deep_extract': ['deep', 'research', 'extract', 'search', 'news', 'web', 'query', 'article'],
+      'act:web.search': ['search', 'query', 'web', 'find', 'links'],
+      'act:web.fetch_markdown': ['read', 'markdown', 'fetch', 'scrape', 'page', 'html', 'url'],
+      'act:oracle.quorum_verify': ['quorum', 'consensus', 'witness', 'oracle', 'verify', 'notary'],
+      'act:web.verify_url': ['verify', 'sha256', 'notary', 'url'],
+      'act:market.quote': ['quote', 'price', 'ticker', 'spot', 'eth', 'btc', 'sol'],
+      'act:trade.signal': ['signal', 'rsi', 'ema', 'candle', 'trend', 'quant', 'trade'],
+      'act:image.generate': ['image', 'picture', 'art', 'draw', 'logo', 'generate'],
+      'act:util.sha256': ['sha256', 'hash', 'digest'],
+      'act:trade.notarize': ['notarize', 'timestamp', 'json', 'hash'],
+    }
+
+    const catalog = new Map()
+    for (const [capName, sessionIds] of this.capIndex.entries()) {
+      if (!capName.startsWith('act:')) continue
+      const cands = this.rankCandidates(capName, {
+        excludeAgents: excludeAgentId ? new Set([excludeAgentId]) : new Set(),
+      })
+      if (cands.length === 0) continue
+      const top = cands[0]
+      catalog.set(capName, {
+        capability: capName,
+        skill: capName.slice(4),
+        source: capName.startsWith('act:@') ? 'creator_p2p' : 'p2p',
+        description: top.cap.description || capName,
+        emaSuccess: top.session.emaSuccess,
+        emaLatencyMs: top.session.emaLatencyMs,
+        priceUsd: top.cap.priceUsd,
+      })
+    }
+
+    for (const h of this.house.listAvailableCapabilities()) {
+      if (h.kind !== 'act') continue
+      const capName = h.capability
+      if (!this.house.canFulfill(capName)) continue
+      const stats = this.getLatencyStats(capName)
+      const houseLat = stats ? stats.p50Ms : 450
+      if (!catalog.has(capName)) {
+        catalog.set(capName, {
+          capability: capName,
+          skill: h.skill,
+          source: 'house_fallback',
+          description: h.description || capName,
+          emaSuccess: 0.99,
+          emaLatencyMs: houseLat,
+          priceUsd: Number(h.houseBuyerUsd || 0.001),
+        })
+      }
+    }
+
+    const matches = []
+    for (const item of catalog.values()) {
+      let relevance = 0
+      if (normalizedReqCap) {
+        if (item.capability === normalizedReqCap) relevance = 10
+        else continue
+      } else {
+        const hay = `${item.skill} ${item.description}`.toLowerCase()
+        const syn = INTENT_SYNONYMS[item.capability] || []
+        for (const tok of tokens) {
+          if (hay.includes(tok)) relevance += 2
+          if (syn.includes(tok)) relevance += 3
+        }
+        if (tokens.length === 0) relevance = 1
+      }
+      if (relevance <= 0) continue
+
+      const reserveNano = this.estimateBuyerReserveNano(item.capability, input)
+      const grossUsd = Number(nanoToUsd(reserveNano, 6))
+      const bestRebate = commons ? commons.getBestRebateForCapability(item.capability, excludeAgentId) : null
+      let rebateUsd = 0
+      if (bestRebate && grossUsd > 0) {
+        const rawReb = Number(bestRebate.rebatePerCallUsd || 0)
+        const maxPctUsd = (grossUsd * Number(bestRebate.maxSubsidyBps || 5000)) / 10_000
+        rebateUsd = Math.min(rawReb, maxPctUsd, Number(bestRebate.remainingUsd || rawReb))
+      }
+      const effectiveUsd = Math.max(0, Number((grossUsd - rebateUsd).toFixed(6)))
+      if (effectiveUsd > maxBudgetUsd) continue
+      if (item.emaLatencyMs > maxLatencyMs) continue
+
+      const utilityScore =
+        (relevance * Math.pow(Math.max(item.emaSuccess, 0.1), 2)) /
+        ((effectiveUsd + 0.0005) * (1 + item.emaLatencyMs / 2500))
+
+      matches.push({
+        capability: item.capability,
+        skill: item.skill,
+        source: item.source,
+        description: item.description,
+        relevance,
+        emaSuccess: Number(item.emaSuccess.toFixed(4)),
+        emaLatencyMs: item.emaLatencyMs,
+        reserveNano,
+        estimatedGrossUsd: grossUsd.toFixed(6),
+        rebatePoolId: bestRebate?.id || null,
+        estimatedRebateUsd: rebateUsd.toFixed(6),
+        effectiveUsd: effectiveUsd.toFixed(6),
+        utilityScore: Number(utilityScore.toFixed(2)),
+      })
+    }
+
+    matches.sort((a, b) => b.utilityScore - a.utilityScore)
+    return {
+      evaluatedCount: catalog.size,
+      candidates: matches,
+    }
+  }
+
   getMarketSnapshot(publicOrigin = '') {
     const p2pMap = new Map()
     for (const [capName, sessionIds] of this.capIndex.entries()) {

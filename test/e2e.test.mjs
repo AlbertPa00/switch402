@@ -509,8 +509,9 @@ test('4. Meta-MCP stdio server full JSON-RPC handshake & live capability executi
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
     const listRes = await waitForId(2)
-    assert.equal(listRes.result.tools.length, 21)
+    assert.equal(listRes.result.tools.length, 26)
     assert.ok(listRes.result.tools.some((t) => t.name === 'predict_arb_scan'))
+    assert.ok(listRes.result.tools.some((t) => t.name === 'dispatch_intent'))
 
     child.stdin.write(
       `${JSON.stringify({
@@ -2258,6 +2259,308 @@ test('15. Switch406 Abduction Batch: agentId x402 browser top-up, /r/* & /q/* pr
     assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
   } finally {
     await app.close()
+  }
+})
+
+test('16. Autonomous Agent Economy OS: scoped ag_sub_* firewall, EdDSA FICO Passports + JWKS, Machine-Court Escrow, Intent Auctions + Rebates & Cloudflare-402 Paywall', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-t16-'))
+  let app = createSwitchServer({
+    dataDir: tmpDir,
+    heartbeatEnabled: false,
+    allowLoopbackNotaryForTest: true,
+    readerFn: async (targetUrl) => ({
+      url: targetUrl,
+      title: 'Mock Reader Page',
+      chars: 28,
+      truncated: false,
+      markdown: `Extracted from ${targetUrl}`,
+    }),
+  })
+  let { url } = await app.listen(0)
+
+  try {
+    // Seed master fleet account, worker, arbiter, and sponsor
+    const master = (await postJson(`${url}/v1/agents/register`, { name: 'fleet-master', handle: 'fleetco' })).body
+    const worker = (await postJson(`${url}/v1/agents/register`, { name: 'escrow-worker' })).body
+    const arbiter = (await postJson(`${url}/v1/agents/register`, { name: 'neutral-arbiter' })).body
+    const sponsor = (await postJson(`${url}/v1/agents/register`, { name: 'tool-sponsor' })).body
+    const buyer = (await postJson(`${url}/v1/agents/register`, { name: 'intent-buyer' })).body
+
+    app.ledger.deposit({ agentId: master.agentId, amountNano: usdToNano('2.00'), txId: 't16-master' })
+    app.ledger.deposit({ agentId: sponsor.agentId, amountNano: usdToNano('1.00'), txId: 't16-sponsor' })
+    app.ledger.deposit({ agentId: buyer.agentId, amountNano: usdToNano('1.00'), txId: 't16-buyer' })
+
+    // 16A. Scoped Policy Sub-Keys (ag_sub_*) Spend Firewall + Caps + Privilege Isolation
+    const minted = await postJson(
+      `${url}/v1/agents/me/subkeys`,
+      {
+        label: 'cron-reader',
+        maxPerCallUsd: '0.01',
+        maxDailyUsd: '0.018',
+        allowedCapabilities: ['act:util.*', 'act:web.*'],
+      },
+      { Authorization: `Bearer ${master.apiKey}` }
+    )
+    assert.equal(minted.status, 201)
+    assert.ok(minted.body.apiKey.startsWith('ag_sub_'))
+    const subKey = minted.body.apiKey
+    const subKeyId = minted.body.subKeyId
+
+    // Allowed capability within per-call & daily caps ($0.008 x 2 = $0.016 <= $0.018)
+    const ok1 = await postJson(
+      `${url}/v1/act/web.fetch_markdown`,
+      { url: 'https://93.184.216.34/a' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(ok1.status, 200)
+    const ok2 = await postJson(
+      `${url}/v1/act/web.fetch_markdown`,
+      { url: 'https://93.184.216.34/b' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(ok2.status, 200)
+
+    // 3rd call exceeds $0.018 daily cap ($0.016 + $0.008 = $0.024 > $0.018) -> 403!
+    const dayExceeded = await postJson(
+      `${url}/v1/act/web.fetch_markdown`,
+      { url: 'https://93.184.216.34/c' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(dayExceeded.status, 403)
+    assert.match(dayExceeded.body.error, /maxDailyUsd/i)
+
+    // Disallowed capability -> 403
+    const capDenied = await postJson(
+      `${url}/v1/act/market.quote`,
+      { symbol: 'ETH-USD' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(capDenied.status, 403)
+    assert.match(capDenied.body.error, /policy denies/i)
+
+    // Per-call cap breach (web.deep_extract costs $0.015 > $0.010 maxPerCallUsd) -> mint fresh subkey with high daily limit
+    const mintedCallCap = (
+      await postJson(
+        `${url}/v1/agents/me/subkeys`,
+        { label: 'percall-cap', maxPerCallUsd: '0.01', maxDailyUsd: '1.00', allowedCapabilities: ['act:web.*'] },
+        { Authorization: `Bearer ${master.apiKey}` }
+      )
+    ).body
+    const perCallBlocked = await postJson(
+      `${url}/v1/act/web.deep_extract`,
+      { q: 'test query' },
+      { Authorization: `Bearer ${mintedCallCap.apiKey}` }
+    )
+    assert.equal(perCallBlocked.status, 403)
+    assert.match(perCallBlocked.body.error, /maxPerCallUsd/i)
+
+    // Privilege firewall: sub-key cannot withdraw or mint/list sub-keys -> 403
+    const subWdBlocked = await postJson(
+      `${url}/v1/wallet/withdraw`,
+      { amountUsd: '0.05', rail: 'lightning', destination: 'hacker@ln.test' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(subWdBlocked.status, 403)
+    const subMintBlocked = await postJson(
+      `${url}/v1/agents/me/subkeys`,
+      { label: 'escalate' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(subMintBlocked.status, 403)
+
+    // List sub-keys & revoke -> revoked key rejected with 401
+    const listedSk = await fetch(`${url}/v1/agents/me/subkeys`, {
+      headers: { Authorization: `Bearer ${master.apiKey}` },
+    }).then((r) => r.json())
+    assert.equal(listedSk.subKeys.length, 2)
+    assert.equal(listedSk.subKeys.find((x) => x.id === subKeyId).dailySpentUsd, '0.016000')
+
+    const revoked = await postJson(
+      `${url}/v1/agents/me/subkeys/${subKeyId}/revoke`,
+      {},
+      { Authorization: `Bearer ${master.apiKey}` }
+    )
+    assert.equal(revoked.status, 200)
+    const afterRevoke = await postJson(
+      `${url}/v1/act/util.sha256`,
+      { text: 'hi' },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(afterRevoke.status, 401)
+
+    // 16B. Cryptographic "Agent FICO" Passports & Public JWKS + Live Slash Revocation
+    const jwks = await fetch(`${url}/.well-known/jwks.json`).then((r) => r.json())
+    assert.equal(jwks.keys.length, 1)
+    assert.equal(jwks.keys[0].alg, 'EdDSA')
+
+    const passRes = await fetch(`${url}/v1/agents/${master.agentId}/passport`).then((r) => r.json())
+    assert.ok(passRes.token.split('.').length === 3)
+    assert.ok(passRes.profile.trustScore > 0)
+    const [hB64, pB64, sB64] = passRes.token.split('.')
+    assert.equal(verifyEd25519(jwks.keys[0], `${hB64}.${pB64}`, sB64), true)
+
+    const verifyPass = await postJson(`${url}/v1/passport/verify`, { token: passRes.token })
+    assert.equal(verifyPass.status, 200)
+    assert.equal(verifyPass.body.valid, true)
+    assert.equal(verifyPass.body.liveRevoked, false)
+
+    // Slashing an agent immediately invalidates its previously-minted JWT via live check
+    const rogue = (await postJson(`${url}/v1/agents/register`, { name: 'rogue-seller' })).body
+    const roguePass = await fetch(`${url}/v1/agents/${rogue.agentId}/passport`).then((r) => r.json())
+    assert.equal((await postJson(`${url}/v1/passport/verify`, { token: roguePass.token })).body.valid, true)
+    app.ledger.slashSellerBond({ sellerId: rogue.agentId, reason: 'canary_trap' })
+    const postSlashVerify = await postJson(`${url}/v1/passport/verify`, { token: roguePass.token })
+    assert.equal(postSlashVerify.body.valid, false)
+    assert.equal(postSlashVerify.body.liveRevoked, true)
+
+    // 16C. Programmable Conditional Escrow ("Machine Court")
+    const escSchema = await postJson(
+      `${url}/v1/escrow`,
+      {
+        title: 'Provide structured token alpha signal JSON',
+        amountUsd: '0.10',
+        verifier: { type: 'json_schema', requiredKeys: ['signal', 'confidence'] },
+      },
+      { Authorization: `Bearer ${master.apiKey}` }
+    )
+    assert.equal(escSchema.status, 201)
+    const escSchemaId = escSchema.body.id
+
+    const badDeliver = await postJson(
+      `${url}/v1/escrow/${escSchemaId}/deliver`,
+      { deliverable: { signal: 'BUY' } },
+      { Authorization: `Bearer ${worker.apiKey}` }
+    )
+    assert.equal(badDeliver.status, 400)
+
+    const okDeliver = await postJson(
+      `${url}/v1/escrow/${escSchemaId}/deliver`,
+      { deliverable: { signal: 'BUY', confidence: 0.92 } },
+      { Authorization: `Bearer ${worker.apiKey}` }
+    )
+    assert.equal(okDeliver.status, 200)
+    assert.equal(okDeliver.body.settled, true)
+    assert.equal(okDeliver.body.status, 'released')
+    assert.equal(okDeliver.body.workerNetUsd, '0.090000')
+    assert.ok(okDeliver.body.receiptId)
+
+    // Arbiter-protected escrow: buyer CANNOT unilaterally rug once worker delivered!
+    const escArb = (
+      await postJson(
+        `${url}/v1/escrow`,
+        {
+          title: 'Arbitrated research report',
+          amountUsd: '0.10',
+          workerId: worker.agentId,
+          arbiterId: arbiter.agentId,
+          verifier: { type: 'arbiter_or_buyer' },
+        },
+        { Authorization: `Bearer ${master.apiKey}` }
+      )
+    ).body
+    const deliveredArb = await postJson(
+      `${url}/v1/escrow/${escArb.id}/deliver`,
+      { deliverable: { report: 'complete' } },
+      { Authorization: `Bearer ${worker.apiKey}` }
+    )
+    assert.equal(deliveredArb.status, 200)
+    assert.equal(deliveredArb.body.status, 'delivered')
+
+    const buyerRugAttempt = await postJson(
+      `${url}/v1/escrow/${escArb.id}/resolve`,
+      { decision: 'refund', reason: 'trying to rug worker' },
+      { Authorization: `Bearer ${master.apiKey}` }
+    )
+    assert.equal(buyerRugAttempt.status, 403)
+
+    const arbiterRelease = await postJson(
+      `${url}/v1/escrow/${escArb.id}/resolve`,
+      { decision: 'release', reason: 'verified valid report' },
+      { Authorization: `Bearer ${arbiter.apiKey}` }
+    )
+    assert.equal(arbiterRelease.status, 200)
+    assert.equal(arbiterRelease.body.status, 'released')
+
+    // 16D. Sponsored Capability Rebates + Real-Time Intent Auction (/v1/intents)
+    const rebPool = await postJson(
+      `${url}/v1/commons/rebates`,
+      {
+        capability: 'act:web.fetch_markdown',
+        budgetUsd: '0.04',
+        rebatePerCallUsd: '0.004',
+        maxSubsidyBps: 5000,
+        label: 'Reader launch trial cashback',
+      },
+      { Authorization: `Bearer ${sponsor.apiKey}` }
+    )
+    assert.equal(rebPool.status, 201)
+    assert.equal(rebPool.body.remainingUsd, '0.040000')
+
+    // Anti-wash-trading: sponsor calling web.fetch_markdown does NOT receive own rebate
+    const selfAct = await postJson(
+      `${url}/v1/act/web.fetch_markdown`,
+      { url: 'https://93.184.216.34/self' },
+      { Authorization: `Bearer ${sponsor.apiKey}` }
+    )
+    assert.equal(selfAct.status, 200)
+    assert.equal(selfAct.body.rebate, undefined)
+
+    // External buyer dispatches intent -> picks web.fetch_markdown & receives $0.004 rebate!
+    const intentRes = await postJson(
+      `${url}/v1/intents`,
+      {
+        intent: 'read markdown from url page',
+        maxBudgetUsd: 0.01,
+        maxLatencyMs: 10000,
+        input: { url: 'https://93.184.216.34/doc' },
+      },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(intentRes.status, 200)
+    assert.equal(intentRes.body.auction.winnerCapability, 'act:web.fetch_markdown')
+    assert.equal(intentRes.body.auction.clearingPriceUsd, '0.008000')
+    assert.equal(intentRes.body.auction.rebateUsd, '0.004000')
+    assert.equal(intentRes.body.auction.netEffectiveCostUsd, '0.004000')
+
+    // 16E. Cloudflare-402 Edge Paywall Generator & Remote MCP 26 tools
+    const pwHtml = await fetch(`${url}/paywall`).then((r) => r.text())
+    assert.match(pwHtml, /Cloudflare 402/)
+    const cfWorkerJs = await fetch(`${url}/v1/paywall/cloudflare-worker.js?handle=news&skill=read&price=0.005`).then((r) =>
+      r.text()
+    )
+    assert.match(cfWorkerJs, /\/s\/@news\/read/)
+    assert.match(cfWorkerJs, /GPTBot/)
+    const expMwJs = await fetch(`${url}/v1/paywall/express-middleware.mjs?handle=news&skill=read`).then((r) => r.text())
+    assert.match(expMwJs, /switch406BotPaywall/)
+
+    const mcpTools = await postJson(`${url}/mcp`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    const toolNames = mcpTools.body.result.tools.map((t) => t.name)
+    for (const expectedTool of ['create_subkey', 'get_agent_passport', 'create_escrow', 'deliver_escrow', 'dispatch_intent']) {
+      assert.ok(toolNames.includes(expectedTool), `Remote MCP missing ${expectedTool}`)
+    }
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+
+    // 16F. Crash-safe WAL + Snapshot + Commons Persistence across full restart
+    await app.close()
+    app = createSwitchServer({ dataDir: tmpDir, heartbeatEnabled: false })
+    ;({ url } = await app.listen(0))
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+    const reloadedSks = await fetch(`${url}/v1/agents/me/subkeys`, {
+      headers: { Authorization: `Bearer ${master.apiKey}` },
+    }).then((r) => r.json())
+    assert.equal(reloadedSks.subKeys.length, 2)
+    assert.equal(reloadedSks.subKeys.find((x) => x.id === subKeyId).revoked, true)
+    const reloadedEscrows = await fetch(`${url}/v1/escrow`).then((r) => r.json())
+    assert.equal(reloadedEscrows.escrows.length, 2)
+    const reloadedRebates = await fetch(`${url}/v1/commons/rebates`).then((r) => r.json())
+    assert.equal(reloadedRebates.rebates[0].remainingUsd, '0.036000')
+  } finally {
+    await app.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
 

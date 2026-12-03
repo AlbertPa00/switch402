@@ -18,6 +18,7 @@ import {
   buildOpenApiSpec,
   renderCreatorStorefrontHtml,
   renderDashboardHtml,
+  renderPaywallBuilderHtml,
   renderReceiptHtml,
   renderScanHtml,
   renderTopupHtml,
@@ -257,7 +258,12 @@ async function handleHttpRequest(req, res, ctx) {
       x402Tester: `${origin}/x402-tester`,
       creators: `${origin}/v1/creators`,
       commons: `${origin}/v1/commons`,
+      rebates: `${origin}/v1/commons/rebates`,
       bounties: `${origin}/v1/bounties`,
+      escrow: `${origin}/v1/escrow`,
+      intents: `${origin}/v1/intents`,
+      jwks: `${origin}/.well-known/jwks.json`,
+      paywall: `${origin}/paywall`,
       leaderboard: `${origin}/v1/leaderboard`,
       workerWs: `${origin.replace(/^http/, 'ws')}/ws/worker`,
       summary,
@@ -278,6 +284,105 @@ async function handleHttpRequest(req, res, ctx) {
   if (method === 'GET' && pathname === '/x402-tester') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(renderX402TesterHtml(origin))
+    return
+  }
+
+  // 1B2. "Cloudflare 402" Edge AI Bot-Paywall Generator (`/paywall` + downloadable scripts)
+  if (method === 'GET' && pathname === '/paywall') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderPaywallBuilderHtml(origin))
+    return
+  }
+
+  if (method === 'GET' && pathname === '/v1/paywall/cloudflare-worker.js') {
+    let rawHandle = 'mysite'
+    try {
+      if (url.searchParams.get('handle')) rawHandle = normalizeCreatorHandle(url.searchParams.get('handle'))
+    } catch {
+      rawHandle = 'mysite'
+    }
+    const rawSkill = String(url.searchParams.get('skill') || 'crawl').replace(/[^a-zA-Z0-9._-]/g, '') || 'crawl'
+    const rawPrice = Number(url.searchParams.get('price') || '0.005')
+    const safePrice = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice.toFixed(4) : '0.0050'
+    const workerJs = `// Switch406 "Cloudflare 402" Edge Bot Paywall — Humans free, AI Bots pay Base USDC ($${safePrice}/read, 90% yours)
+// Pair with: npx switch402 publish --handle ${rawHandle} --skill ${rawSkill} --price ${safePrice} --proxy http://127.0.0.1:8000/extract
+const SWITCH_ENDPOINT = '${origin}/s/@${rawHandle}/${rawSkill}';
+const BOT_UA_RE = /GPTBot|OAI-SearchBot|ClaudeBot|Claude-Web|PerplexityBot|Google-Extended|CCBot|Bytespider|Amazonbot|Diffbot|meta-externalagent|curl\\/|python-requests|Go-http-client/i;
+
+export default {
+  async fetch(request) {
+    const ua = request.headers.get('user-agent') || '';
+    const accept = request.headers.get('accept') || '';
+    const hasPayAuth = Boolean(
+      request.headers.get('payment-signature') ||
+      request.headers.get('x-payment') ||
+      request.headers.get('authorization')
+    );
+    const isAgent = BOT_UA_RE.test(ua) || accept.includes('text/markdown') || accept.includes('application/x-ndjson');
+    if (!isAgent && !hasPayAuth) {
+      return fetch(request); // Normal human browsers pass straight to origin for free
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    for (const h of ['authorization', 'payment-signature', 'x-payment']) {
+      const v = request.headers.get(h);
+      if (v) headers[h] = v;
+    }
+    return fetch(SWITCH_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: request.url, userAgent: ua, method: request.method }),
+    });
+  },
+};
+`
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' })
+    res.end(workerJs)
+    return
+  }
+
+  if (method === 'GET' && pathname === '/v1/paywall/express-middleware.mjs') {
+    let rawHandle = 'mysite'
+    try {
+      if (url.searchParams.get('handle')) rawHandle = normalizeCreatorHandle(url.searchParams.get('handle'))
+    } catch {
+      rawHandle = 'mysite'
+    }
+    const rawSkill = String(url.searchParams.get('skill') || 'crawl').replace(/[^a-zA-Z0-9._-]/g, '') || 'crawl'
+    const rawPrice = Number(url.searchParams.get('price') || '0.005')
+    const safePrice = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice.toFixed(4) : '0.0050'
+    const mwJs = `// Switch406 Zero-Dep Express/Node AI Bot Paywall Middleware ($${safePrice}/read -> keep 90%)
+// Pair with: npx switch402 publish --handle ${rawHandle} --skill ${rawSkill} --price ${safePrice} --proxy http://127.0.0.1:8000/extract
+const SWITCH_ENDPOINT = '${origin}/s/@${rawHandle}/${rawSkill}';
+const BOT_UA_RE = /GPTBot|OAI-SearchBot|ClaudeBot|Claude-Web|PerplexityBot|Google-Extended|CCBot|Bytespider|Amazonbot|Diffbot|curl\\/|python-requests/i;
+
+export function switch406BotPaywall() {
+  return async (req, res, next) => {
+    const ua = String(req.headers['user-agent'] || '');
+    const accept = String(req.headers.accept || '');
+    const hasPayAuth = Boolean(req.headers['payment-signature'] || req.headers['x-payment'] || req.headers.authorization);
+    const isAgent = BOT_UA_RE.test(ua) || accept.includes('text/markdown');
+    if (!isAgent && !hasPayAuth) return next();
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (req.headers.authorization) headers.authorization = req.headers.authorization;
+    if (req.headers['payment-signature']) headers['payment-signature'] = req.headers['payment-signature'];
+    if (req.headers['x-payment']) headers['x-payment'] = req.headers['x-payment'];
+
+    const upstream = await fetch(SWITCH_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: req.originalUrl || req.url, userAgent: ua }),
+    });
+    res.status(upstream.status);
+    for (const [k, v] of upstream.headers.entries()) {
+      if (!['content-encoding', 'transfer-encoding', 'content-length'].includes(k.toLowerCase())) res.setHeader(k, v);
+    }
+    return res.send(await upstream.text());
+  };
+}
+`
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' })
+    res.end(mwJs)
     return
   }
 
@@ -359,6 +464,7 @@ async function handleHttpRequest(req, res, ctx) {
       method: 'GET',
       description: 'Zero-SDK clean Markdown URL reader (/r/<url>)',
       reserveNano,
+      policyCapabilities: [capability],
       inputSchema: { type: 'object', properties: { url: { type: 'string' } } },
       inputExample: { url: targetUrl },
     })
@@ -468,6 +574,7 @@ async function handleHttpRequest(req, res, ctx) {
       method: 'GET',
       description: 'Zero-SDK instant web search + multi-page Markdown extract (/q/<query>)',
       reserveNano,
+      policyCapabilities: [capability],
       inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
       inputExample: { q: queryText },
     })
@@ -735,6 +842,11 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  if (method === 'GET' && pathname === '/.well-known/jwks.json') {
+    sendJson(res, 200, ledger.getPublicJwks())
+    return
+  }
+
   if (method === 'GET' && pathname === '/.well-known/x402') {
     const snap = router.getMarketSnapshot(origin)
     const resources = snap.houseFallbackBook
@@ -776,6 +888,7 @@ async function handleHttpRequest(req, res, ctx) {
   if (method === 'GET' && pathname === '/v1/market') {
     sendJson(res, 200, {
       ...router.getMarketSnapshot(origin),
+      activeRebates: commons.listRebatePools({ activeOnly: true }),
       heartbeat: heartbeat.getSnapshot(),
       commons: commons.getCommonsSnapshot(),
       ledger: ledger.summary(),
@@ -859,6 +972,7 @@ async function handleHttpRequest(req, res, ctx) {
       sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
       return
     }
+    if (rejectIfSubKey(req, res)) return
     const body = await readJsonBody(req)
     try {
       const handle = ledger.claimHandle(agent.id, body.handle)
@@ -872,6 +986,95 @@ async function handleHttpRequest(req, res, ctx) {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     }
+    return
+  }
+
+  // 2B. Scoped Policy Sub-Keys ("Spend Firewall for Agent Fleets")
+  if ((method === 'GET' || method === 'POST') && pathname === '/v1/agents/me/subkeys') {
+    const agent = authenticateBearer(req, ledger)
+    if (!agent) {
+      sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
+      return
+    }
+    if (rejectIfSubKey(req, res)) return
+    if (method === 'GET') {
+      sendJson(res, 200, { agentId: agent.id, subKeys: ledger.listSubKeys(agent.id) })
+      return
+    }
+    const body = await readJsonBody(req)
+    try {
+      const created = ledger.createSubKey({
+        parentAgentId: agent.id,
+        label: body.label || '',
+        maxPerCallUsd: body.maxPerCallUsd ?? null,
+        maxDailyUsd: body.maxDailyUsd ?? null,
+        allowedCapabilities: body.allowedCapabilities || ['*'],
+        ttlHours: body.ttlHours ?? null,
+      })
+      sendJson(res, 201, created)
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+    }
+    return
+  }
+
+  const subKeyRevokeMatch = pathname.match(/^\/v1\/agents\/me\/subkeys\/([^/]+)\/revoke$/)
+  if (method === 'POST' && subKeyRevokeMatch) {
+    const agent = authenticateBearer(req, ledger)
+    if (!agent) {
+      sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
+      return
+    }
+    if (rejectIfSubKey(req, res)) return
+    try {
+      const subKeyId = decodeURIComponent(subKeyRevokeMatch[1])
+      sendJson(res, 200, ledger.revokeSubKey({ parentAgentId: agent.id, subKeyId }))
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    }
+    return
+  }
+
+  // 2C. Cryptographic "Agent FICO" Passports (EdDSA JWT + real-time revocation check)
+  if (method === 'GET' && pathname === '/v1/agents/me/passport') {
+    const agent = authenticateBearer(req, ledger)
+    if (!agent) {
+      sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
+      return
+    }
+    const ttl = Number(url.searchParams.get('ttlSec') || 3600)
+    sendJson(
+      res,
+      200,
+      ledger.issueAgentPassport(agent.id, origin, commons.getAgentContractStats(agent.id), ttl)
+    )
+    return
+  }
+
+  const passportMatch = pathname.match(/^\/v1\/agents\/(ag_[0-9a-f]{12})\/passport$/)
+  if (method === 'GET' && passportMatch) {
+    const targetId = passportMatch[1]
+    const acct = ledger.getAgent(targetId)
+    if (!acct) {
+      sendJson(res, 404, { error: `Unknown agent: ${targetId}` })
+      return
+    }
+    const ttl = Number(url.searchParams.get('ttlSec') || 3600)
+    sendJson(
+      res,
+      200,
+      ledger.issueAgentPassport(targetId, origin, commons.getAgentContractStats(targetId), ttl)
+    )
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/passport/verify') {
+    const body = await readJsonBody(req)
+    if (!String(body.token || '').trim()) {
+      sendJson(res, 400, { error: 'Missing "token" JWT to verify' })
+      return
+    }
+    sendJson(res, 200, ledger.verifyAgentPassport(body.token))
     return
   }
 
@@ -1072,6 +1275,7 @@ async function handleHttpRequest(req, res, ctx) {
       sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
       return
     }
+    if (rejectIfSubKey(req, res)) return
     const body = await readJsonBody(req)
     try {
       const wd = await payments.processWithdrawal({
@@ -1240,6 +1444,7 @@ async function handleHttpRequest(req, res, ctx) {
         ? `Grounded OpenAI chat completion with live ${grounded.groundingSkill} data + Ed25519 receipt`
         : 'OpenAI-compatible keyless chat completions across Claude, GPT-4o, Gemini, DeepSeek & Qwen',
       reserveNano,
+      policyCapabilities: grounded ? [capability, `act:${grounded.groundingSkill}`] : [capability],
       inputSchema: {
         type: 'object',
         properties: {
@@ -1263,8 +1468,9 @@ async function handleHttpRequest(req, res, ctx) {
     try {
       if (grounded) {
         ledger.releaseReservation(reservationId)
-        const skillResId = ledger.reserve(buyerId, skillReserveNano, 'call')
-        llmResId = ledger.reserve(buyerId, llmReserveNano, 'call')
+        const skId = req._authSubKey?.id || null
+        const skillResId = ledger.reserve(buyerId, skillReserveNano, 'call', skId)
+        llmResId = ledger.reserve(buyerId, llmReserveNano, 'call', skId)
         if (!skillResId || !llmResId) {
           if (skillResId) ledger.releaseReservation(skillResId)
           if (llmResId) ledger.releaseReservation(llmResId)
@@ -1422,6 +1628,7 @@ async function handleHttpRequest(req, res, ctx) {
       method: 'POST',
       description: 'Generate AI image via OpenRouter / P2P GPU workers',
       reserveNano,
+      policyCapabilities: [capability],
       inputSchema: house.skillMeta['image.generate']?.inputSchema || null,
       inputExample: house.skillMeta['image.generate']?.example || null,
     })
@@ -1567,6 +1774,7 @@ async function handleHttpRequest(req, res, ctx) {
       method,
       description: house.skillMeta?.[skill]?.description || `Atomic capability ${skill}`,
       reserveNano,
+      policyCapabilities: [capability],
       inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
       inputExample: house.skillMeta?.[skill]?.example || null,
     })
@@ -1591,6 +1799,13 @@ async function handleHttpRequest(req, res, ctx) {
               maxPriceUsd,
               signal: abortCtrl.signal,
             })
+      const rebate = commons.applyCapabilityRebate({
+        capability,
+        buyerId: authResult.buyerId,
+        sellerId: out.provider,
+        settledGrossNano: out.settlement.grossNano,
+        isKeylessOmnibus: authResult.isKeylessOmnibus,
+      })
       const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
       sendJson(
         res,
@@ -1603,6 +1818,7 @@ async function handleHttpRequest(req, res, ctx) {
           receiptId: out.settlement.receiptId,
           receiptUrl,
           costUsd: nanoToUsd(out.settlement.grossNano, 6),
+          ...(rebate ? { rebate } : {}),
           latencyMs: out.latencyMs,
           output: out.output,
         },
@@ -1612,6 +1828,7 @@ async function handleHttpRequest(req, res, ctx) {
           'X-Switch402-Mode': out.mode,
           'X-Switch402-Provider': out.provider,
           'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+          ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
           ...(authResult.paymentResponseHeader
             ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
             : {}),
@@ -1695,6 +1912,7 @@ async function handleHttpRequest(req, res, ctx) {
         method,
         description: skillMeta?.description || `Creator endpoint @${cleanHandle}/${skill}`,
         reserveNano,
+        policyCapabilities: [capability],
         inputSchema: skillMeta?.inputSchema || null,
       })
       if (!authResult) return
@@ -1709,6 +1927,13 @@ async function handleHttpRequest(req, res, ctx) {
           maxPriceUsd,
           signal: abortCtrl.signal,
         })
+        const rebate = commons.applyCapabilityRebate({
+          capability,
+          buyerId: authResult.buyerId,
+          sellerId: out.provider,
+          settledGrossNano: out.settlement.grossNano,
+          isKeylessOmnibus: authResult.isKeylessOmnibus,
+        })
         const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
         sendJson(
           res,
@@ -1722,6 +1947,7 @@ async function handleHttpRequest(req, res, ctx) {
             receiptId: out.settlement.receiptId,
             receiptUrl,
             costUsd: nanoToUsd(out.settlement.grossNano, 6),
+            ...(rebate ? { rebate } : {}),
             latencyMs: out.latencyMs,
             output: out.output,
           },
@@ -1732,6 +1958,7 @@ async function handleHttpRequest(req, res, ctx) {
             'X-Switch402-Mode': out.mode,
             'X-Switch402-Provider': out.provider,
             'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+            ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
             ...(authResult.paymentResponseHeader
               ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
               : {}),
@@ -1962,6 +2189,7 @@ async function handleHttpRequest(req, res, ctx) {
           submissionId: body.submissionId,
         })
       } else {
+        if (rejectIfSubKey(req, res)) return
         out = commons.cancelOrExpireBounty({ bountyId, callerId: agent.id })
       }
       if (out.receiptId) {
@@ -2080,6 +2308,309 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  // 7. Sponsored Capability Rebate Pools, Conditional Escrow ("Machine Court") & Intent Auctions
+  if (method === 'GET' && pathname === '/v1/commons/rebates') {
+    const activeOnly = url.searchParams.get('activeOnly') === 'true'
+    sendJson(res, 200, { rebates: commons.listRebatePools({ activeOnly }) })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/commons/rebates') {
+    const body = await readJsonBody(req)
+    let budgetNano
+    let rebatePerCallNano
+    try {
+      budgetNano = usdToNano(String(body.budgetUsd ?? '0.10'))
+      rebatePerCallNano = usdToNano(String(body.rebatePerCallUsd ?? '0.002'))
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+      return
+    }
+    if (!String(body.capability || '').trim()) {
+      sendJson(res, 400, { error: 'Rebate requires "capability" (e.g. "act:predict.arb_scan")' })
+      return
+    }
+    if (req.headers.authorization) {
+      const a = authenticateBearer(req, ledger)
+      if (a && rejectIfSubKey(req, res)) return
+    }
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: 'commons_rebate_sponsor',
+      method: 'POST',
+      reserveNano: budgetNano,
+      policyCapabilities: ['commons:rebate'],
+    })
+    if (!authResult) return
+    try {
+      ledger.releaseReservation(authResult.reservationId)
+      const created = commons.createRebatePool({
+        sponsorId: authResult.buyerId,
+        capability: body.capability,
+        budgetNano,
+        rebatePerCallNano,
+        maxSubsidyBps: body.maxSubsidyBps ?? 5000,
+        label: body.label || '',
+      })
+      sendJson(
+        res,
+        201,
+        created,
+        authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}
+      )
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    } finally {
+      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+    }
+    return
+  }
+
+  if (method === 'GET' && pathname === '/v1/escrow') {
+    const status = url.searchParams.get('status') || 'all'
+    const agentId = url.searchParams.get('agentId') || null
+    sendJson(res, 200, { escrows: commons.listEscrows({ status, agentId }) })
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/escrow') {
+    const body = await readJsonBody(req)
+    let amountNano
+    try {
+      amountNano = usdToNano(String(body.amountUsd ?? '0.05'))
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+      return
+    }
+    if (!String(body.title || '').trim() || !body.verifier) {
+      sendJson(res, 400, { error: 'Escrow requires "title", "amountUsd", and "verifier"' })
+      return
+    }
+    if (req.headers.authorization) {
+      const a = authenticateBearer(req, ledger)
+      if (a && rejectIfSubKey(req, res)) return
+    }
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: 'escrow_lock',
+      method: 'POST',
+      reserveNano: amountNano,
+      policyCapabilities: ['escrow:create'],
+    })
+    if (!authResult) return
+    try {
+      ledger.releaseReservation(authResult.reservationId)
+      const created = commons.createEscrow({
+        buyerId: authResult.buyerId,
+        workerId: body.workerId || null,
+        arbiterId: body.arbiterId || null,
+        title: body.title,
+        description: body.description || '',
+        amountNano,
+        ttlHours: body.ttlHours ?? 72,
+        verifier: body.verifier,
+      })
+      sendJson(
+        res,
+        201,
+        created,
+        authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}
+      )
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    } finally {
+      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+    }
+    return
+  }
+
+  const escrowActionMatch = pathname.match(/^\/v1\/escrow\/([^/]+)\/(deliver|resolve)$/)
+  if (method === 'POST' && escrowActionMatch) {
+    const agent = authenticateBearer(req, ledger)
+    if (!agent) {
+      sendJson(res, 401, { error: 'Missing or invalid Authorization: Bearer <ag_live_key>' })
+      return
+    }
+    if (agent.banned) {
+      sendJson(res, 403, { error: 'Agent account is suspended' })
+      return
+    }
+    const escrowId = decodeURIComponent(escrowActionMatch[1])
+    const action = escrowActionMatch[2]
+    if (action === 'resolve' && rejectIfSubKey(req, res)) return
+    const body = await readJsonBody(req)
+    try {
+      const out =
+        action === 'deliver'
+          ? await commons.deliverEscrow({
+              escrowId,
+              workerId: agent.id,
+              deliverable: body.deliverable ?? null,
+              url: body.url ?? null,
+            })
+          : commons.resolveEscrow({
+              escrowId,
+              callerId: agent.id,
+              decision: body.decision,
+              reason: body.reason || '',
+            })
+      if (out.receiptId) out.receiptUrl = `${origin}/v1/receipts/${out.receiptId}`
+      sendJson(res, 200, out)
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.message })
+    }
+    return
+  }
+
+  const escrowGetMatch = pathname.match(/^\/v1\/escrow\/([^/]+)$/)
+  if (method === 'GET' && escrowGetMatch) {
+    const esc = commons.getEscrow(decodeURIComponent(escrowGetMatch[1]))
+    if (!esc) {
+      sendJson(res, 404, { error: `Unknown escrow: ${escrowGetMatch[1]}` })
+      return
+    }
+    sendJson(res, 200, esc)
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/intents') {
+    const body = await readJsonBody(req)
+    const intent = String(body.intent || '').trim()
+    const capabilityFilter = String(body.capability || '').trim()
+    if (!intent && !capabilityFilter) {
+      sendJson(res, 400, { error: 'Intent dispatch requires "intent" description or "capability"' })
+      return
+    }
+    const maxBudgetUsd =
+      body.maxBudgetUsd !== undefined && body.maxBudgetUsd !== null ? Number(body.maxBudgetUsd) : 0.1
+    const maxLatencyMs =
+      body.maxLatencyMs !== undefined && body.maxLatencyMs !== null ? Number(body.maxLatencyMs) : 15_000
+    const input = body.input && typeof body.input === 'object' ? body.input : {}
+
+    const preAuth = authenticateBearer(req, ledger)
+    const ranked = router.rankIntentCandidates({
+      intent,
+      capability: capabilityFilter,
+      maxBudgetUsd,
+      maxLatencyMs,
+      excludeAgentId: preAuth ? preAuth.id : null,
+      commons,
+      input,
+    })
+    if (ranked.candidates.length === 0) {
+      sendJson(res, 404, {
+        error: 'No capability matched your intent within maxBudgetUsd / maxLatencyMs constraints',
+        evaluatedCount: ranked.evaluatedCount,
+      })
+      return
+    }
+
+    const winner = ranked.candidates[0]
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    if (hasPaymentSig && !router.canFulfill(winner.capability)) {
+      sendJson(res, 503, { error: `Winning capability ${winner.capability} unavailable — x402 payment NOT settled.` })
+      return
+    }
+
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: `intent_${winner.skill}`,
+      method: 'POST',
+      description: `Intent auction winner for "${intent.slice(0, 80)}" -> ${winner.capability}`,
+      reserveNano: winner.reserveNano,
+      policyCapabilities: [winner.capability],
+    })
+    if (!authResult) return
+
+    const abortCtrl = createResponseAbortController(res)
+    try {
+      const out =
+        winner.skill === 'oracle.quorum_verify'
+          ? await router.routeQuorumVerify({
+              buyerId: authResult.buyerId,
+              reservationId: authResult.reservationId,
+              input,
+              signal: abortCtrl.signal,
+            })
+          : await router.routeAct({
+              buyerId: authResult.buyerId,
+              reservationId: authResult.reservationId,
+              skill: winner.skill,
+              input,
+              maxPriceUsd: maxBudgetUsd,
+              signal: abortCtrl.signal,
+            })
+      const rebate = commons.applyCapabilityRebate({
+        capability: winner.capability,
+        buyerId: authResult.buyerId,
+        sellerId: out.provider,
+        settledGrossNano: out.settlement.grossNano,
+        isKeylessOmnibus: authResult.isKeylessOmnibus,
+      })
+      const grossNum = Number(nanoToUsd(out.settlement.grossNano, 6))
+      const rebNum = rebate ? Number(rebate.rebateUsd) : 0
+      const netEffective = Math.max(0, grossNum - rebNum)
+      const savedVsMax = Math.max(0, maxBudgetUsd - netEffective)
+      const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          auction: {
+            intent,
+            candidatesEvaluated: ranked.evaluatedCount,
+            shortlistedCount: ranked.candidates.length,
+            winnerCapability: winner.capability,
+            winnerProvider: out.provider,
+            winnerMode: out.mode,
+            utilityScore: winner.utilityScore,
+            clearingPriceUsd: grossNum.toFixed(6),
+            rebateUsd: rebNum.toFixed(6),
+            netEffectiveCostUsd: netEffective.toFixed(6),
+            savedVsMaxBudgetUsd: savedVsMax.toFixed(6),
+          },
+          ...(rebate ? { rebate } : {}),
+          receiptId: out.settlement.receiptId,
+          receiptUrl,
+          latencyMs: out.latencyMs,
+          output: out.output,
+        },
+        {
+          'X-Switch402-Receipt': out.settlement.receiptId,
+          'X-Switch402-Receipt-Url': receiptUrl,
+          'X-Switch402-Mode': out.mode,
+          'X-Switch402-Provider': out.provider,
+          'X-Switch402-Cost-Usd': grossNum.toFixed(6),
+          ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
+          ...(authResult.paymentResponseHeader
+            ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
+            : {}),
+        }
+      )
+    } catch (err) {
+      sendJson(res, 502, { error: err.message })
+    } finally {
+      if (authResult.isKeylessOmnibus) {
+        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      }
+    }
+    return
+  }
+
   sendJson(res, 404, {
     error: `Unknown route ${method} ${pathname}`,
     docs: `${origin}/llms.txt`,
@@ -2157,6 +2688,7 @@ async function resolveBuyerAndReserve({
   method,
   description = null,
   reserveNano,
+  policyCapabilities = null,
   inputSchema = null,
   inputExample = null,
 }) {
@@ -2186,8 +2718,28 @@ async function resolveBuyerAndReserve({
   const topupUrl = agent ? `${origin}/topup?agent=${agent.id}` : `${origin}/topup`
   const paymentSig = req.headers['payment-signature'] || req.headers['x-payment']
 
+  if (!agent && !paymentSig) {
+    const rawAuth = String(req.headers.authorization || '').trim()
+    if (/^bearer\s+ag_sub_/i.test(rawAuth)) {
+      sendJson(res, 401, { error: 'Invalid, expired, or revoked sub-key (ag_sub_*)' })
+      return null
+    }
+  }
+
   if (agent && !paymentSig) {
-    const reservationId = ledger.reserve(agent.id, reserveNano, 'call')
+    const subKey = req._authSubKey || null
+    if (subKey) {
+      try {
+        ledger.assertSubKeyPolicy(subKey.id, policyCapabilities || [capabilityName], reserveNano)
+      } catch (policyErr) {
+        sendJson(res, policyErr.statusCode || 403, {
+          error: policyErr.message,
+          subKeyId: subKey.id,
+        })
+        return null
+      }
+    }
+    const reservationId = ledger.reserve(agent.id, reserveNano, 'call', subKey ? subKey.id : null)
     if (reservationId) {
       return { buyerId: agent.id, reservationId, isKeylessOmnibus: false }
     }
@@ -2252,10 +2804,26 @@ async function resolveBuyerAndReserve({
 }
 
 function authenticateBearer(req, ledger) {
+  req._authSubKey = null
   const hdr = String(req.headers.authorization || '')
   if (!hdr.toLowerCase().startsWith('bearer ')) return null
   const token = hdr.slice(7).trim()
+  if (token.startsWith('ag_sub_')) {
+    const resolved = ledger.resolveSubKeyByToken(token)
+    if (!resolved) return null
+    req._authSubKey = resolved.subKey
+    return resolved.agent
+  }
   return ledger.getAgentByApiKey(token)
+}
+
+function rejectIfSubKey(req, res) {
+  if (!req._authSubKey) return false
+  sendJson(res, 403, {
+    error: 'Scoped sub-key (ag_sub_*) is not permitted to perform withdrawals or key/escrow admin actions',
+    subKeyId: req._authSubKey.id,
+  })
+  return true
 }
 
 async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -2811,6 +3379,78 @@ async function handleRemoteMcp(req, res, ctx) {
         },
       },
     },
+    {
+      name: 'create_subkey',
+      description: 'Mint a scoped policy sub-key (ag_sub_*) with per-call USD cap, daily USD cap, and capability allowlist.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          maxPerCallUsd: { type: 'string' },
+          maxDailyUsd: { type: 'string' },
+          allowedCapabilities: { type: 'array', items: { type: 'string' } },
+          ttlHours: { type: 'number' },
+          apiKey: { type: 'string', description: 'Master ag_live_... API key' },
+        },
+      },
+    },
+    {
+      name: 'get_agent_passport',
+      description: 'Fetch a signed EdDSA JWT Agent FICO Passport (0-1000 trustScore, bond, contract completions) for any agentId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: { type: 'string', description: 'Target agentId (ag_...); omit for self' },
+          apiKey: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'create_escrow',
+      description: 'Lock USD in programmable Machine-Court escrow verified by sha256_deliverable, json_schema, http_notary, or arbiter_or_buyer.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          amountUsd: { type: 'string' },
+          workerId: { type: 'string' },
+          arbiterId: { type: 'string' },
+          verifier: { type: 'object' },
+          apiKey: { type: 'string' },
+        },
+        required: ['title', 'amountUsd', 'verifier'],
+      },
+    },
+    {
+      name: 'deliver_escrow',
+      description: 'Deliver work to an open escrow for instant automated verification and payout.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          escrowId: { type: 'string' },
+          deliverable: {},
+          url: { type: 'string' },
+          apiKey: { type: 'string' },
+        },
+        required: ['escrowId'],
+      },
+    },
+    {
+      name: 'dispatch_intent',
+      description: 'Run a real-time Intent Reverse Auction to auto-pick the highest-utility capability (factoring rebates, latency & success) within maxBudgetUsd.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          intent: { type: 'string' },
+          capability: { type: 'string' },
+          maxBudgetUsd: { type: 'number' },
+          maxLatencyMs: { type: 'number' },
+          input: { type: 'object' },
+          apiKey: { type: 'string' },
+        },
+        required: ['intent'],
+      },
+    },
   ]
 
   const resources = [
@@ -2889,9 +3529,19 @@ async function handleRemoteMcp(req, res, ctx) {
     const toolName = msg.params?.name
     const toolArgs = msg.params?.arguments || {}
     const snap = router.getMarketSnapshot(origin)
-    const agent =
-      authenticateBearer(req, ledger) ||
-      (toolArgs.apiKey ? ledger.getAgentByApiKey(String(toolArgs.apiKey).trim()) : null)
+    let agent = authenticateBearer(req, ledger)
+    if (!agent && toolArgs.apiKey) {
+      const k = String(toolArgs.apiKey).trim()
+      if (k.startsWith('ag_sub_')) {
+        const resSk = ledger.resolveSubKeyByToken(k)
+        if (resSk) {
+          req._authSubKey = resSk.subKey
+          agent = resSk.agent
+        }
+      } else {
+        agent = ledger.getAgentByApiKey(k)
+      }
+    }
 
     const okResult = (obj) =>
       sendJson(res, 200, {
@@ -2944,7 +3594,11 @@ async function handleRemoteMcp(req, res, ctx) {
         }
       }
 
-      const reservationId = ledger.reserve(targetAgent.id, reserveNano, 'call')
+      if (req._authSubKey) {
+        ledger.assertSubKeyPolicy(req._authSubKey.id, capability, reserveNano)
+      }
+
+      const reservationId = ledger.reserve(targetAgent.id, reserveNano, 'call', req._authSubKey?.id || null)
       if (!reservationId) {
         return {
           ok: false,
@@ -3218,7 +3872,10 @@ async function handleRemoteMcp(req, res, ctx) {
         }
 
         const reserveNano = router.estimateBuyerReserveNano(`llm:${model}`, body)
-        const reservationId = ledger.reserve(agent.id, reserveNano, 'call')
+        if (req._authSubKey) {
+          ledger.assertSubKeyPolicy(req._authSubKey.id, `llm:${model}`, reserveNano)
+        }
+        const reservationId = ledger.reserve(agent.id, reserveNano, 'call', req._authSubKey?.id || null)
         if (!reservationId) {
           return okResult({
             ok: false,
@@ -3361,6 +4018,77 @@ async function handleRemoteMcp(req, res, ctx) {
           proofReceiptUrl: notaryRes.ok ? notaryRes.receiptUrl : sigRes.receiptUrl,
           sandboxCallsRemaining: notaryRes.ok ? notaryRes.sandboxCallsRemaining : sigRes.sandboxCallsRemaining,
         })
+      }
+
+      if (toolName === 'create_subkey') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        if (req._authSubKey) return okResult({ error: 'Scoped sub-keys cannot mint sub-keys' })
+        return okResult(
+          ledger.createSubKey({
+            parentAgentId: agent.id,
+            label: toolArgs.label || '',
+            maxPerCallUsd: toolArgs.maxPerCallUsd ?? null,
+            maxDailyUsd: toolArgs.maxDailyUsd ?? null,
+            allowedCapabilities: toolArgs.allowedCapabilities || ['*'],
+            ttlHours: toolArgs.ttlHours ?? null,
+          })
+        )
+      }
+
+      if (toolName === 'get_agent_passport') {
+        const targetId = toolArgs.agentId ? String(toolArgs.agentId).trim() : agent?.id
+        if (!targetId) return okResult({ error: 'Pass agentId or authenticate first' })
+        const p = ledger.issueAgentPassport(targetId, origin, commons.getAgentContractStats(targetId))
+        return okResult(p || { error: `Unknown agent: ${targetId}` })
+      }
+
+      if (toolName === 'create_escrow') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        if (req._authSubKey) return okResult({ error: 'Scoped sub-keys cannot lock escrows' })
+        return okResult(
+          commons.createEscrow({
+            buyerId: agent.id,
+            workerId: toolArgs.workerId || null,
+            arbiterId: toolArgs.arbiterId || null,
+            title: toolArgs.title,
+            description: toolArgs.description || '',
+            amountNano: usdToNano(String(toolArgs.amountUsd ?? '0.05')),
+            verifier: toolArgs.verifier,
+          })
+        )
+      }
+
+      if (toolName === 'deliver_escrow') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        const out = await commons.deliverEscrow({
+          escrowId: toolArgs.escrowId,
+          workerId: agent.id,
+          deliverable: toolArgs.deliverable ?? null,
+          url: toolArgs.url ?? null,
+        })
+        if (out.receiptId) out.receiptUrl = `${origin}/v1/receipts/${out.receiptId}`
+        return okResult(out)
+      }
+
+      if (toolName === 'dispatch_intent') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        const maxBudgetUsd = toolArgs.maxBudgetUsd != null ? Number(toolArgs.maxBudgetUsd) : 0.1
+        const maxLatencyMs = toolArgs.maxLatencyMs != null ? Number(toolArgs.maxLatencyMs) : 15_000
+        const ranked = router.rankIntentCandidates({
+          intent: toolArgs.intent || '',
+          capability: toolArgs.capability || '',
+          maxBudgetUsd,
+          maxLatencyMs,
+          excludeAgentId: agent.id,
+          commons,
+          input: toolArgs.input || {},
+        })
+        if (ranked.candidates.length === 0) {
+          return okResult({ ok: false, error: 'No matching capability within budget/latency constraints' })
+        }
+        const winner = ranked.candidates[0]
+        const actOut = await runActForMcpAgent(agent, winner.skill, toolArgs.input || {})
+        return okResult({ ...actOut, auctionWinner: winner.capability, utilityScore: winner.utilityScore })
       }
 
       sendJson(res, 200, {

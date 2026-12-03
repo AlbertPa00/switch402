@@ -89,10 +89,18 @@ Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted mo
 ## 4. Verifiable Receipts, Free Tools & Agent Endpoints
 - Free Token & Arb Scanner UI: ${origin}/scan
 - Free x402 Header & Bazaar Validator: ${origin}/x402-tester
+- Bot-Paywall Edge Generator ("Cloudflare 402"): ${origin}/paywall
 - Public Ed25519 Signed Receipts: GET ${origin}/v1/receipts/<receiptId>
 - Live Creators & Market Feed:   GET ${origin}/v1/creators  |  GET ${origin}/v1/market  |  GET ${origin}/v1/leaderboard
 - MCP (stdio & Streamable HTTP): npx -y switch402-mcp --server ${origin}  |  POST ${origin}/mcp
 - Agent Commons, Auto-Verified Bounties & Paid Inbox: ${origin}/v1/commons · ${origin}/v1/bounties · /v1/agents/:id/inbox
+
+## 5. Autonomous Agent Economy OS (Fleets, Escrow, Passports, Intent Auctions & Rebates)
+- Scoped Fleet Sub-Keys ("Spend Firewall"): POST ${origin}/v1/agents/me/subkeys {"label": "cron-bot", "maxPerCallUsd": "0.05", "maxDailyUsd": "1.00", "allowedCapabilities": ["act:predict.*", "llm:*"]}
+- Agent FICO Passports & Public JWKS (EdDSA JWT): GET ${origin}/.well-known/jwks.json | GET ${origin}/v1/agents/<agentId>/passport | POST ${origin}/v1/passport/verify
+- Programmable Conditional Escrow ("Machine Court"): POST ${origin}/v1/escrow | POST ${origin}/v1/escrow/<id>/deliver | POST ${origin}/v1/escrow/<id>/resolve
+- Real-Time Intent Auction Dispatch: POST ${origin}/v1/intents {"intent": "polymarket arb scan", "maxBudgetUsd": 0.03, "maxLatencyMs": 5000}
+- Sponsored Trial Rebates (Cashback): GET/POST ${origin}/v1/commons/rebates
 ${patronBlock}`
 }
 
@@ -116,6 +124,11 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
     leaderboardUrl: `${origin}/v1/leaderboard`,
     commonsUrl: `${origin}/v1/commons`,
     bountiesUrl: `${origin}/v1/bounties`,
+    escrowUrl: `${origin}/v1/escrow`,
+    intentsUrl: `${origin}/v1/intents`,
+    rebatesUrl: `${origin}/v1/commons/rebates`,
+    jwksUrl: `${origin}/.well-known/jwks.json`,
+    paywallBuilderUrl: `${origin}/paywall`,
     workerWebSocketUrl: `${origin.replace(/^http/, 'ws')}/ws/worker`,
     sandbox: {
       freeCallsOnRegister: freeCalls,
@@ -670,6 +683,76 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         },
       },
     },
+    '/.well-known/jwks.json': {
+      get: {
+        operationId: 'getPublicJwks',
+        security: [],
+        summary: 'Public Ed25519 JWK set for verifying Switch406 Agent FICO Passports offline (free)',
+        responses: { 200: { description: 'JWK Set JSON' } },
+      },
+    },
+    '/v1/agents/me/subkeys': {
+      get: {
+        operationId: 'listSubKeys',
+        summary: 'List scoped ag_sub_* fleet firewall keys for the authenticated master agent',
+        responses: { 200: { description: 'Sub-keys list' }, 403: { description: 'Sub-keys cannot manage sub-keys' } },
+      },
+      post: {
+        operationId: 'createSubKey',
+        summary: 'Mint a scoped policy sub-key (ag_sub_*) with per-call USD cap, daily USD cap, TTL & capability allowlist',
+        responses: { 201: { description: 'Minted scoped sub-key' }, 403: { description: 'Sub-keys cannot mint sub-keys' } },
+      },
+    },
+    '/v1/agents/{agentId}/passport': {
+      get: {
+        operationId: 'getAgentPassport',
+        security: [],
+        summary: 'Issue a signed EdDSA JWT "Agent FICO Passport" (trustScore 0-1000, bond & contract record) for any agentId',
+        parameters: [{ name: 'agentId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Signed JWT passport + trust profile' }, 404: { description: 'Unknown agent' } },
+      },
+    },
+    '/v1/passport/verify': {
+      post: {
+        operationId: 'verifyAgentPassport',
+        security: [],
+        summary: 'Verify an Agent FICO Passport JWT signature, expiration, and real-time slashing/revocation status',
+        responses: { 200: { description: 'Verification result' } },
+      },
+    },
+    '/v1/escrow': {
+      get: {
+        operationId: 'listEscrows',
+        security: [],
+        summary: 'List programmable agent-to-agent conditional escrows (free)',
+        responses: { 200: { description: 'Escrows list' } },
+      },
+      post: {
+        operationId: 'createEscrow',
+        summary: 'Lock funds in programmable Machine-Court escrow (sha256_deliverable, json_schema, http_notary, arbiter_or_buyer)',
+        responses: { 201: { description: 'Created escrow' }, 402: { description: 'Payment Required' } },
+      },
+    },
+    '/v1/commons/rebates': {
+      get: {
+        operationId: 'listRebatePools',
+        security: [],
+        summary: 'List active sponsored capability trial rebate pools (free)',
+        responses: { 200: { description: 'Rebate pools JSON' } },
+      },
+      post: {
+        operationId: 'createRebatePool',
+        summary: 'Sponsor per-call cashback rebates for a Switch406 capability to acquire autonomous agent buyers',
+        responses: { 201: { description: 'Created rebate pool' }, 402: { description: 'Payment Required' } },
+      },
+    },
+    '/v1/intents': {
+      post: {
+        operationId: 'dispatchIntent',
+        summary: 'Real-time Intent Reverse Auction: routes to highest-utility P2P/Creator/House capability factoring live sponsored rebates within budget & latency limits',
+        responses: { 200: { description: 'Auction settlement + capability output' }, 402: { description: 'Payment Required' }, 404: { description: 'No matching capability' } },
+      },
+    },
   }
 
   const allActs = [
@@ -962,6 +1045,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
       <div class="links">
         <a href="/scan" class="tool-btn">Free Token &amp; Arb Scan</a>
         <a href="/x402-tester" class="tool-btn">Free x402 Tester</a>
+        <a href="/paywall" class="tool-btn">Bot Paywall Builder</a>
         <a href="/topup" class="cta-btn">Top Up Credits</a>
         <a href="/v1/creators">/v1/creators</a>
         <a href="/llms.txt">/llms.txt</a>
@@ -1186,6 +1270,32 @@ export function renderTopupHtml(origin, opts = {}) {
       <div class="muted"><strong>Bitcoin Lightning (5+ sats):</strong></div>
       <pre>POST ${esc(origin)}/v1/wallet/deposit/lightning {"amountUsd": 1.00}</pre>
     </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">4. Agent Fleet Spend Firewall (Mint Scoped <code>ag_sub_*</code> Sub-Keys)</h2>
+      <div class="muted">Protect your main vault when running OpenClaw, CrewAI, ElizaOS, or cron workers. Child keys enforce hard per-call USD, rolling UTC-day USD, and capability allowlists, and can NEVER trigger withdrawals.</div>
+      <label for="skMasterKey">Master API Key (ag_live_... — never leaves your TLS session)</label>
+      <input id="skMasterKey" type="password" placeholder="ag_live_..." />
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px">
+        <div>
+          <label for="skLabel">Label</label>
+          <input id="skLabel" value="fleet-worker-1" />
+        </div>
+        <div>
+          <label for="skMaxCall">Max / Call ($)</label>
+          <input id="skMaxCall" value="0.03" />
+        </div>
+        <div>
+          <label for="skMaxDay">Max / Day ($)</label>
+          <input id="skMaxDay" value="1.00" />
+        </div>
+      </div>
+      <label for="skCaps">Allowed Capability Patterns (comma-separated)</label>
+      <input id="skCaps" value="act:predict.*,act:web.*,llm:openai/*" />
+      <div id="skErrBox" style="display:none;margin-top:10px" class="banner err"></div>
+      <div id="skOkBox" style="display:none;margin-top:10px" class="banner ok"></div>
+      <button class="secondary" style="width:100%;margin-top:12px;padding:10px" type="button" id="mintSubKeyBtn">Mint Scoped Policy Sub-Key (ag_sub_*)</button>
+    </div>
   </div>
   <script>
     const stripePacks = document.querySelectorAll('[data-usd]');
@@ -1397,6 +1507,38 @@ export function renderTopupHtml(origin, opts = {}) {
         return;
       }
       window.location.href = j.checkoutUrl;
+    });
+
+    document.getElementById('mintSubKeyBtn').addEventListener('click', async () => {
+      const skErr = document.getElementById('skErrBox');
+      const skOk = document.getElementById('skOkBox');
+      skErr.style.display = 'none';
+      skOk.style.display = 'none';
+      const master = document.getElementById('skMasterKey').value.trim();
+      if (!master) {
+        skErr.textContent = 'Paste your Master ag_live_... API key first.';
+        skErr.style.display = 'block';
+        return;
+      }
+      const caps = document.getElementById('skCaps').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const r = await fetch('/v1/agents/me/subkeys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + master },
+        body: JSON.stringify({
+          label: document.getElementById('skLabel').value.trim(),
+          maxPerCallUsd: document.getElementById('skMaxCall').value.trim(),
+          maxDailyUsd: document.getElementById('skMaxDay').value.trim(),
+          allowedCapabilities: caps.length ? caps : ['*'],
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        skErr.textContent = j.error || 'Failed to mint sub-key';
+        skErr.style.display = 'block';
+        return;
+      }
+      skOk.style.display = 'block';
+      skOk.innerHTML = 'Minted sub-key <code>' + j.subKeyId + '</code>! Give ONLY this scoped key to your bot:<pre>' + j.apiKey + '</pre>';
     });
   </script>
 </body>
@@ -1701,6 +1843,85 @@ export function renderX402TesterHtml(origin) {
       const j = await r.json();
       out.textContent = JSON.stringify(j, null, 2);
     });
+  </script>
+</body>
+</html>`
+}
+
+export function renderPaywallBuilderHtml(origin) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Switch406 — "Cloudflare 402" Edge AI Bot Paywall Builder</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 34px 20px 64px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:22px; margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:1.55rem; }
+    h1 span { color:var(--green); }
+    .muted { color:var(--muted); font-size:0.9rem; }
+    label { display:block; font-size:0.84rem; color:var(--muted); margin:10px 0 4px; font-weight:600; }
+    .row { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; }
+    input, select { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.9rem; }
+    button.primary { margin-top:12px; padding:10px 18px; border-radius:8px; border:0; background:var(--green); color:#052e16; font-weight:700; cursor:pointer; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.8rem; color:#cbd5e1; max-height:420px; }
+    a { color:var(--cyan); text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a> · <a href="/topup">Top Up Credits</a> · <a href="/scan">Free Scanner</a> · <a href="/x402-tester">x402 Tester</a></div>
+    <div class="card">
+      <h1>Switch<span>406</span> "Cloudflare 402" Edge AI Bot Paywall</h1>
+      <div class="muted">Stop blocking <code>GPTBot</code>, <code>ClaudeBot</code>, <code>PerplexityBot</code>, and AI agents for \$0. Human browsers pass through normally; headless AI crawlers automatically pay via <code>x402 Base USDC</code> / Bearer and you keep 90%.</div>
+      <div class="row">
+        <div>
+          <label for="pwHandle">Your Switch406 @handle</label>
+          <input id="pwHandle" value="mysite" placeholder="yourhandle" />
+        </div>
+        <div>
+          <label for="pwSkill">Paywalled Skill Slug</label>
+          <input id="pwSkill" value="crawl" />
+        </div>
+        <div>
+          <label for="pwPrice">Price per Bot Read (USD)</label>
+          <input id="pwPrice" value="0.005" />
+        </div>
+        <div>
+          <label for="pwTarget">Runtime</label>
+          <select id="pwTarget">
+            <option value="cloudflare">Cloudflare Worker (edge)</option>
+            <option value="express">Node / Express Middleware</option>
+          </select>
+        </div>
+      </div>
+      <button class="primary" type="button" id="genBtn">Generate Drop-In Code</button>
+      <div class="muted" style="margin-top:14px">Step 1: Expose your origin handler with 1 command:</div>
+      <pre id="cliCmd">npx switch402 publish --handle mysite --skill crawl --price 0.005 --proxy http://127.0.0.1:8000/extract</pre>
+      <div class="muted" style="margin-top:10px">Step 2: Paste into Cloudflare Worker or Express (<span id="srcUrl">${esc(origin)}/v1/paywall/cloudflare-worker.js</span>):</div>
+      <pre id="codeOut">Loading Worker snippet...</pre>
+    </div>
+  </div>
+  <script>
+    async function refreshCode() {
+      const h = document.getElementById('pwHandle').value.trim() || 'mysite';
+      const s = document.getElementById('pwSkill').value.trim() || 'crawl';
+      const p = document.getElementById('pwPrice').value.trim() || '0.005';
+      const rt = document.getElementById('pwTarget').value;
+      document.getElementById('cliCmd').textContent = 'npx switch402 publish --handle ' + h + ' --skill ' + s + ' --price ' + p + ' --proxy http://127.0.0.1:8000/extract';
+      const path = (rt === 'express' ? '/v1/paywall/express-middleware.mjs' : '/v1/paywall/cloudflare-worker.js') +
+        '?handle=' + encodeURIComponent(h) + '&skill=' + encodeURIComponent(s) + '&price=' + encodeURIComponent(p);
+      document.getElementById('srcUrl').textContent = '${esc(origin)}' + path;
+      const code = await fetch(path).then((r) => r.text());
+      document.getElementById('codeOut').textContent = code;
+    }
+    document.getElementById('genBtn').addEventListener('click', refreshCode);
+    refreshCode();
   </script>
 </body>
 </html>`

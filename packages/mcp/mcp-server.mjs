@@ -382,6 +382,84 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'create_subkey',
+    description:
+      'Mint a scoped policy sub-key (ag_sub_*) with per-call USD cap, daily USD cap, TTL & capability allowlist.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: 'Sub-key label (e.g. "cron-bot")' },
+        maxPerCallUsd: { type: 'string', description: 'Max USD per call (e.g. "0.03")' },
+        maxDailyUsd: { type: 'string', description: 'Max rolling UTC daily spend USD (e.g. "1.00")' },
+        allowedCapabilities: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Allowlist globs (e.g. ["act:predict.*", "llm:openai/*"])',
+        },
+        ttlHours: { type: 'number', description: 'Optional expiration in hours' },
+      },
+    },
+  },
+  {
+    name: 'get_agent_passport',
+    description:
+      'Fetch a signed EdDSA JWT "Agent FICO Passport" (0-1000 trustScore, bond, contract completions) for any agentId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Target agentId (ag_...); omit for self' },
+      },
+    },
+  },
+  {
+    name: 'create_escrow',
+    description:
+      'Lock USD in programmable Machine-Court escrow verified by sha256_deliverable, json_schema, http_notary, or arbiter_or_buyer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+        amountUsd: { type: 'string' },
+        workerId: { type: 'string' },
+        arbiterId: { type: 'string' },
+        ttlHours: { type: 'number' },
+        verifier: { type: 'object' },
+      },
+      required: ['title', 'amountUsd', 'verifier'],
+    },
+  },
+  {
+    name: 'deliver_escrow',
+    description:
+      'Deliver work (JSON object/string or public URL) to an open escrow for instant automated verification and payout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        escrowId: { type: 'string' },
+        deliverable: {},
+        url: { type: 'string' },
+      },
+      required: ['escrowId'],
+    },
+  },
+  {
+    name: 'dispatch_intent',
+    description:
+      'Run a real-time Intent Reverse Auction to auto-pick the highest-utility capability (factoring rebates, latency & success) within maxBudgetUsd.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        intent: { type: 'string' },
+        capability: { type: 'string' },
+        maxBudgetUsd: { type: 'number' },
+        maxLatencyMs: { type: 'number' },
+        input: { type: 'object' },
+      },
+      required: ['intent'],
+    },
+  },
 ]
 
 const RESOURCES = [
@@ -750,6 +828,102 @@ async function executeTool(name, toolArgs = {}) {
       sandboxRemaining: resp.headers.get('x-switch402-sandbox-remaining'),
       reply: json?.choices?.[0]?.message?.content ?? json,
     }
+  }
+
+  if (name === 'create_subkey') {
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/agents/me/subkeys`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        label: toolArgs.label || '',
+        maxPerCallUsd: toolArgs.maxPerCallUsd ?? null,
+        maxDailyUsd: toolArgs.maxDailyUsd ?? null,
+        allowedCapabilities: toolArgs.allowedCapabilities || ['*'],
+        ttlHours: toolArgs.ttlHours ?? null,
+      }),
+      signal: AbortSignal.timeout(12_000),
+    })
+    return resp.json()
+  }
+
+  if (name === 'get_agent_passport') {
+    const targetId = String(toolArgs.agentId || '').trim()
+    if (targetId) {
+      const resp = await fetch(`${SERVER_URL}/v1/agents/${encodeURIComponent(targetId)}/passport`, {
+        signal: AbortSignal.timeout(12_000),
+      })
+      return resp.json()
+    }
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/agents/me/passport`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(12_000),
+    })
+    return resp.json()
+  }
+
+  if (name === 'create_escrow') {
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/escrow`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        title: toolArgs.title,
+        description: toolArgs.description || '',
+        amountUsd: toolArgs.amountUsd,
+        ...(toolArgs.workerId ? { workerId: toolArgs.workerId } : {}),
+        ...(toolArgs.arbiterId ? { arbiterId: toolArgs.arbiterId } : {}),
+        ...(toolArgs.ttlHours != null ? { ttlHours: toolArgs.ttlHours } : {}),
+        verifier: toolArgs.verifier,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    return resp.json()
+  }
+
+  if (name === 'deliver_escrow') {
+    const key = await ensureApiKey()
+    const escrowId = encodeURIComponent(String(toolArgs.escrowId || '').trim())
+    const resp = await fetch(`${SERVER_URL}/v1/escrow/${escrowId}/deliver`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        ...(toolArgs.deliverable !== undefined ? { deliverable: toolArgs.deliverable } : {}),
+        ...(toolArgs.url ? { url: toolArgs.url } : {}),
+      }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    return resp.json()
+  }
+
+  if (name === 'dispatch_intent') {
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/intents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        intent: toolArgs.intent || '',
+        ...(toolArgs.capability ? { capability: toolArgs.capability } : {}),
+        ...(toolArgs.maxBudgetUsd != null ? { maxBudgetUsd: toolArgs.maxBudgetUsd } : {}),
+        ...(toolArgs.maxLatencyMs != null ? { maxLatencyMs: toolArgs.maxLatencyMs } : {}),
+        input: toolArgs.input || {},
+      }),
+      signal: AbortSignal.timeout(45_000),
+    })
+    return resp.json()
   }
 
   throw new Error(`Unknown MCP tool: ${name}`)
