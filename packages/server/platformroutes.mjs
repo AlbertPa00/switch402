@@ -1,16 +1,12 @@
 import { nanoToUsd, signEd25519, usdToNano } from '../protocol/index.mjs'
 import { cacheableSkillConfig, parseMaxAgeHeader } from './cache.mjs'
+import { AgentKvStore, kvCanonicalMessage } from './kv.mjs'
 import { renderWatchtowerBadgeSvg } from './watchtower.mjs'
 
 const BATCH_SKILLS = new Set(['chain.alpha_scan', 'web.fetch_markdown', 'market.quote'])
 const KV_READ_PRICE_NANO = usdToNano('0.0002')
 const KV_WRITE_PRICE_NANO = usdToNano('0.001')
 const BATCH_SCREEN_PRICE_NANO = usdToNano('0.001')
-
-function cachedPriceNano(house, skill) {
-  const full = house.estimateHouseBuyerNano(skill)
-  return (full + 1n) / 2n
-}
 
 function getPathValue(obj, path) {
   let cur = obj
@@ -89,52 +85,10 @@ function screeningProjection(skill, output = {}) {
 }
 
 function signKvPayload(ledger, agentId, ser) {
-  const canonical = [
-    'switch406-kv-v1',
-    agentId,
-    ser.namespace,
-    ser.key,
-    String(ser.version),
-    ser.valueSha256,
-    '',
-  ].join('\n')
-  // expiresAt is part of the canonical payload; splice it in at the exact schema position.
-  const withExpiry = canonical.replace(/\n$/, `\n${ser.expiresAt}`)
+  const canonicalMessage = kvCanonicalMessage(agentId, ser)
   return {
-    signature: signEd25519(ledger.receiptSigner.privateJwk, withExpiry),
-    canonicalMessage: withExpiry,
-  }
-}
-
-async function settleZeroUpstreamCall({ req, res, helpers, ctx, pathname, method, capabilityName, reserveNano, policyCapabilities, description, input, output, latencyMs = 0 }) {
-  const { ledger, payments } = ctx
-  const authResult = await helpers.resolveBuyerAndReserve({
-    req,
-    res,
-    ledger,
-    payments,
-    pathAndQuery: pathname,
-    capabilityName,
-    method,
-    description,
-    reserveNano,
-    policyCapabilities,
-  })
-  if (!authResult) return null
-  try {
-    const settlement = ledger.settlePlatformService({
-      reservationId: authResult.reservationId,
-      buyerId: authResult.buyerId,
-      capability: capabilityName,
-      grossNano: reserveNano,
-      units: 1,
-      latencyMs,
-    })
-    ledger.attachReceiptProof(settlement.receiptId, { input, output })
-    return { authResult, settlement }
-  } catch (err) {
-    ledger.releaseReservation(authResult.reservationId)
-    throw err
+    signature: signEd25519(ledger.receiptSigner.privateJwk, canonicalMessage),
+    canonicalMessage,
   }
 }
 
@@ -275,7 +229,7 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
     let operationOutput
     let operationInput = { namespace, key }
     try {
-      AgentKvStore_validate(namespace, key)
+      AgentKvStore.validatePath(namespace, key)
       if (isWrite) {
         operationInput = {
           namespace,
@@ -501,11 +455,10 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
         screeningFeeUsd: '0.001000',
         onlyFullChargeWhere: body.onlyFullChargeWhere ?? null,
         latencyMs,
-        items: results.map((r) => ({
-          ...r,
-          chargeUsd: nanoToUsd(BigInt(r.chargeNano), 6),
-          chargeNano: undefined,
-        })),
+        items: results.map((r) => {
+          const { chargeNano, ...rest } = r
+          return { ...rest, chargeUsd: nanoToUsd(chargeNano, 6) }
+        }),
       },
       {
         ...(settlement ? { 'X-Switch402-Receipt': settlement.receiptId, 'X-Switch402-Receipt-Url': receiptUrl, 'X-Switch402-Cost-Usd': nanoToUsd(settlement.grossNano, 6) } : {}),
@@ -614,19 +567,4 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
   }
 
   return false
-}
-
-function AgentKvStore_validate(namespace, key) {
-  // Keep route validation delegated to the store without exposing its class here.
-  // The constructor method is static but avoiding an import cycle makes the error text consistent.
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(namespace)) {
-    const err = new Error('KV namespace must be 1-64 chars: lowercase a-z, 0-9, dash or underscore')
-    err.statusCode = 400
-    throw err
-  }
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/.test(key)) {
-    const err = new Error('KV key must be 1-128 chars: alphanumeric plus . _ : @ -')
-    err.statusCode = 400
-    throw err
-  }
 }

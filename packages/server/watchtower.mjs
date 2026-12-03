@@ -183,66 +183,77 @@ export class WatchtowerService {
     if (!mon) throw new Error(`Unknown monitor: ${monitorId}`)
     if (this._inFlight.has(mon.id)) return this.serializeMonitor(mon)
     this._inFlight.add(mon.id)
-    const startedAt = Date.now()
-    let reservationId = null
-    if (mon.active) {
-      reservationId = this.ledger.reserve(mon.ownerAgentId, this.probePriceNano, 'call')
-      if (!reservationId) {
+    try {
+      const startedAt = Date.now()
+      const reservationId = mon.active
+        ? this.ledger.reserve(mon.ownerAgentId, this.probePriceNano, 'call')
+        : null
+      if (mon.active && !reservationId) {
+        // Insolvent owner: deactivate WITHOUT counting a fake failed probe.
         mon.active = false
         mon.pausedReason = 'insufficient_balance'
+        mon.nextProbeAt = Date.now() + mon.intervalMs
+        this._appendWal({ type: 'UPSERT_MONITOR', ts: Date.now(), monitor: mon })
+        return this.serializeMonitor(mon)
       }
-    }
 
-    let probeOut = { ok: false, error: mon.pausedReason || 'monitor_inactive' }
-    if (mon.active) {
-      try {
-        probeOut = this.probeExecutor
-          ? await this.probeExecutor(mon)
-          : await this._defaultProbe(mon)
-      } catch (err) {
-        probeOut = { ok: false, error: err.message || String(err) }
+      let probeOut = { ok: false, error: 'monitor_inactive' }
+      if (mon.active) {
+        try {
+          probeOut = this.probeExecutor
+            ? await this.probeExecutor(mon)
+            : await this._defaultProbe(mon)
+        } catch (err) {
+          probeOut = { ok: false, error: err.message || String(err) }
+        }
       }
-    }
-    const latencyMs = Date.now() - startedAt
+      const latencyMs = Date.now() - startedAt
 
-    if (mon.active && reservationId) {
-      const settlement = this.ledger.settlePlatformService({
-        reservationId,
-        buyerId: mon.ownerAgentId,
-        capability: `watchtower.${mon.kind}_probe`,
-        grossNano: this.probePriceNano,
-        units: 1,
+      if (mon.active && reservationId) {
+        try {
+          const settlement = this.ledger.settlePlatformService({
+            reservationId,
+            buyerId: mon.ownerAgentId,
+            capability: `watchtower.${mon.kind}_probe`,
+            grossNano: this.probePriceNano,
+            units: 1,
+            latencyMs,
+          })
+          mon.lastReceiptId = settlement.receiptId
+          this.ledger.attachReceiptProof(settlement.receiptId, {
+            input: { watchtowerProbe: mon.id, kind: mon.kind, target: this._targetDescription(mon) },
+            output: probeOut,
+          })
+        } catch (err) {
+          this.ledger.releaseReservation(reservationId)
+          throw err
+        }
+      }
+
+      mon.lastProbeAt = Date.now()
+      mon.lastLatencyMs = latencyMs
+      mon.lastOk = Boolean(probeOut?.ok)
+      mon.lastError = mon.lastOk ? null : String(probeOut?.error || 'probe_failed').slice(0, 160)
+      mon.probesTotal += 1
+      if (mon.lastOk) {
+        mon.probesOk += 1
+        mon.consecutiveFailures = 0
+      } else {
+        mon.consecutiveFailures += 1
+      }
+      mon.nextProbeAt = Date.now() + mon.intervalMs
+      mon.lastProbeOutput = {
+        ok: mon.lastOk,
+        status: probeOut?.status ?? null,
         latencyMs,
-      })
-      mon.lastReceiptId = settlement.receiptId
-      this.ledger.attachReceiptProof(settlement.receiptId, {
-        input: { watchtowerProbe: mon.id, kind: mon.kind, target: this._targetDescription(mon) },
-        output: probeOut,
-      })
+        checkedUtc: new Date().toISOString(),
+        ...(mon.lastError ? { error: mon.lastError } : {}),
+      }
+      this._appendWal({ type: 'UPSERT_MONITOR', ts: Date.now(), monitor: mon })
+      return this.serializeMonitor(mon)
+    } finally {
+      this._inFlight.delete(mon.id)
     }
-
-    mon.lastProbeAt = Date.now()
-    mon.lastLatencyMs = latencyMs
-    mon.lastOk = Boolean(probeOut?.ok)
-    mon.lastError = mon.lastOk ? null : String(probeOut?.error || 'probe_failed').slice(0, 160)
-    mon.probesTotal += 1
-    if (mon.lastOk) {
-      mon.probesOk += 1
-      mon.consecutiveFailures = 0
-    } else {
-      mon.consecutiveFailures += 1
-    }
-    mon.nextProbeAt = Date.now() + mon.intervalMs
-    mon.lastProbeOutput = {
-      ok: mon.lastOk,
-      status: probeOut?.status ?? null,
-      latencyMs,
-      checkedUtc: new Date().toISOString(),
-      ...(mon.lastError ? { error: mon.lastError } : {}),
-    }
-    this._appendWal({ type: 'UPSERT_MONITOR', ts: Date.now(), monitor: mon })
-    this._inFlight.delete(mon.id)
-    return this.serializeMonitor(mon)
   }
 
   async _defaultProbe(mon) {
@@ -278,10 +289,42 @@ export class WatchtowerService {
   _appendWal(ev) {
     if (this._walFd === null) return
     fs.writeSync(this._walFd, `${JSON.stringify(ev)}\n`)
+    this._walEventsSinceCompact = (this._walEventsSinceCompact || 0) + 1
+    if (this._walEventsSinceCompact >= 2000) {
+      try {
+        this._compactSnapshot()
+      } catch {
+        // best effort; WAL remains correct even without compaction
+      }
+    }
+  }
+
+  _compactSnapshot() {
+    if (!this.dataDir) return
+    const walPath = path.join(this.dataDir, 'watchtower.wal.jsonl')
+    const snapPath = `${walPath}.snapshot.json`
+    const monitors = Array.from(this.monitors.values())
+    fs.writeFileSync(`${snapPath}.tmp`, JSON.stringify({ version: 1, ts: Date.now(), monitors }), 'utf8')
+    fs.renameSync(`${snapPath}.tmp`, snapPath)
+    if (this._walFd !== null) fs.closeSync(this._walFd)
+    fs.writeFileSync(walPath, '', 'utf8')
+    this._walFd = fs.openSync(walPath, 'a')
+    this._walEventsSinceCompact = 0
   }
 
   _loadFromDisk() {
     const walPath = path.join(this.dataDir, 'watchtower.wal.jsonl')
+    const snapPath = `${walPath}.snapshot.json`
+    if (fs.existsSync(snapPath)) {
+      try {
+        const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'))
+        for (const mon of snap.monitors || []) {
+          if (mon?.id) this.monitors.set(mon.id, mon)
+        }
+      } catch {
+        // corrupt snapshot ignored; WAL replay still applies newer state
+      }
+    }
     if (!fs.existsSync(walPath)) return
     for (const line of fs.readFileSync(walPath, 'utf8').split('\n')) {
       if (!line.trim()) continue

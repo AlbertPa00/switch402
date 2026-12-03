@@ -4,7 +4,7 @@ import { acceptWebSocketUpgrade, nanoToUsd, sha256Hex, signEd25519, usdToNano } 
 import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
 import { NOTARIZED_CACHE_SKILLS, NotarizedOutputCache, cacheableSkillConfig, parseMaxAgeHeader } from './cache.mjs'
 import { AgentKvStore } from './kv.mjs'
-import { WatchtowerService, renderWatchtowerBadgeSvg } from './watchtower.mjs'
+import { WatchtowerService } from './watchtower.mjs'
 import { handlePlatformRoutes } from './platformroutes.mjs'
 import {
   HouseUpstream,
@@ -2263,7 +2263,14 @@ export function switch406BotPaywall() {
             receiptUrl,
             costUsd: nanoToUsd(totalGrossNano, 6),
             creatorCostUsd: nanoToUsd(out.settlement.grossNano, 6),
-            ...(dependencyResults.length ? { dependencies: dependencyResults.map((d) => ({ ...d, output: undefined })) } : {}),
+            ...(dependencyResults.length
+              ? {
+                  dependencies: dependencyResults.map((d) => {
+                    const { output: _depOutput, ...depMeta } = d
+                    return depMeta
+                  }),
+                }
+              : {}),
             ...(rebate ? { rebate } : {}),
             latencyMs: out.latencyMs + dependencyResults.reduce((sum, d) => sum + (d.latencyMs || 0), 0),
             output: out.output,

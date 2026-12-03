@@ -6,6 +6,19 @@ import { sha256Hex, signEd25519 } from '../protocol/index.mjs'
 const MAX_TTL_SECONDS = 30 * 24 * 3600
 const DEFAULT_TTL_SECONDS = 24 * 3600
 
+/** Canonical Ed25519 payload for a serialized KV record (schema switch406-kv-v1). */
+export function kvCanonicalMessage(agentId, ser) {
+  return [
+    'switch406-kv-v1',
+    agentId,
+    ser.namespace,
+    ser.key,
+    String(ser.version),
+    ser.valueSha256,
+    String(ser.expiresAt),
+  ].join('\n')
+}
+
 function cloneJson(val) {
   return val === undefined ? undefined : JSON.parse(JSON.stringify(val))
 }
@@ -202,15 +215,7 @@ export class AgentKvStore {
       ...(includeValue ? { value: cloneJson(rec.value) } : {}),
     }
     if (signerPrivateJwk) {
-      const canonical = [
-        'switch406-kv-v1',
-        rec.agentId,
-        rec.namespace,
-        rec.key,
-        String(rec.version),
-        valueSha256,
-        String(rec.expiresAt),
-      ].join('\n')
+      const canonical = kvCanonicalMessage(rec.agentId, { ...out, valueSha256 })
       out.signature = signEd25519(signerPrivateJwk, canonical)
       out.canonicalMessage = canonical
     }
