@@ -122,7 +122,7 @@ async function main() {
     flags.server ||
     process.env.SWITCH402_URL ||
     saved.serverUrl ||
-    'https://switch402.fly.dev'
+    'https://switch406.com'
   ).replace(/\/+$/, '')
 
   if (cmd === 'register') {

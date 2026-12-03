@@ -4,7 +4,7 @@
   "description": "x402 grid: alpha scan, deep extract, quorum oracle, LLM/images & creator paywalls",
   "version": "0.2.0",
   "title": "Switch402",
-  "websiteUrl": "https://switch402.fly.dev",
+  "websiteUrl": "https://switch406.com",
   "packages": [
     {
       "registryType": "npm",
@@ -20,7 +20,7 @@
           "isRequired": false,
           "format": "string",
           "isSecret": false,
-          "default": "https://switch402.fly.dev"
+          "default": "https://switch406.com"
         }
       ]
     }
@@ -28,7 +28,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://switch402.fly.dev/mcp"
+      "url": "https://switch406.com/mcp"
     }
   ]
 }

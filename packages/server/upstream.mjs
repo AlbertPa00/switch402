@@ -1026,7 +1026,7 @@ async function runDuckDuckGoSearch(q, maxResults = 8) {
   const res = await fetch('https://lite.duckduckgo.com/lite/', {
     method: 'POST',
     headers: {
-      'User-Agent': 'Switch402-Search/1.0 (+https://switch402.fly.dev)',
+      'User-Agent': 'Switch402-Search/1.0 (+https://switch406.com)',
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'text/html',
     },
@@ -1047,7 +1047,7 @@ async function fetchReadableMarkdownPage(rawUrl, maxChars = 16_000, timeoutMs = 
     const safeUrl = await assertSafePublicUrl(currentUrl)
     resp = await fetch(safeUrl.href, {
       headers: {
-        'User-Agent': 'Switch402-Reader/1.0 (+https://switch402.fly.dev)',
+        'User-Agent': 'Switch402-Reader/1.0 (+https://switch406.com)',
         Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
       },
       redirect: 'manual',

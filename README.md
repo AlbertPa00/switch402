@@ -35,14 +35,14 @@ npm start
 npx switch402 publish --handle you --skill research --price 0.02 --proxy http://127.0.0.1:8000/run
 
 # 4. Or add Switch402 MCP to Claude Code / Cursor / Antigravity
-npx -y switch402-mcp --server https://switch402.fly.dev
+npx -y switch402-mcp --server https://switch406.com
 ```
 
 ## Keyless call example (x402, no account)
 
 ```bash
 # 402 challenge -> sign -> paid result. $0.025 USDC on Base.
-curl -X POST https://switch402.fly.dev/v1/act/chain.alpha_scan \
+curl -X POST https://switch406.com/v1/act/chain.alpha_scan \
   -H 'Content-Type: application/json' \
   -d '{"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}'
 # -> HTTP 402 + PAYMENT-REQUIRED header -> re-send with PAYMENT-SIGNATURE

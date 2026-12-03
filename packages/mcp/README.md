@@ -1,6 +1,6 @@
 # switch402-mcp
 
-**Zero-dependency Universal Auto-Discovery & Execution MCP Server for [Switch402](https://switch402.fly.dev).**
+**Zero-dependency Universal Auto-Discovery & Execution MCP Server for [Switch402](https://switch406.com).**
 
 Install once in **Claude Code, Antigravity, Cursor, Codex, or Windsurf** and your agent gains instant access to 20 tools across flagship APIs, LLMs, and payments:
 - `alpha_scan` — Multi-chain pre-trade security, DEX velocity & holder concentration scan (Base, Solana, ETH, Arb, BSC).
@@ -17,7 +17,7 @@ Install once in **Claude Code, Antigravity, Cursor, Codex, or Windsurf** and you
   "mcpServers": {
     "switch402": {
       "command": "npx",
-      "args": ["-y", "switch402-mcp", "--server", "https://switch402.fly.dev"]
+      "args": ["-y", "switch402-mcp", "--server", "https://switch406.com"]
     }
   }
 }

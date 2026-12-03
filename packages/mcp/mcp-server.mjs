@@ -30,7 +30,7 @@ function getFlag(name, fallback) {
 }
 
 const SERVER_URL = String(
-  getFlag('server', process.env.SWITCH402_URL || 'https://switch402.fly.dev')
+  getFlag('server', process.env.SWITCH402_URL || 'https://switch406.com')
 ).replace(/\/+$/, '')
 
 const CONFIG_PATH = getFlag(
