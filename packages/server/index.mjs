@@ -24,6 +24,26 @@ import {
   renderTopupHtml,
   renderX402TesterHtml,
 } from './docs.mjs'
+import {
+  DOCS_GUIDE_SLUGS,
+  renderArbLeaderboardHtml,
+  renderDocsGuideHtml,
+  renderTokenPageHtml,
+} from './seopages.mjs'
+
+// 5-minute in-memory cache for the public SEO pages (keyed per token/page).
+const seoPageCache = new Map()
+async function seoCached(key, ttlMs, loader) {
+  const hit = seoPageCache.get(key)
+  if (hit && hit.expiresAt > Date.now()) return hit.value
+  const value = await loader()
+  seoPageCache.set(key, { value, expiresAt: Date.now() + ttlMs })
+  if (seoPageCache.size > 500) {
+    const oldest = seoPageCache.keys().next().value
+    seoPageCache.delete(oldest)
+  }
+  return value
+}
 
 /**
  * Create a complete, stateless Switch402 HTTP/SSE + WebSocket server instance.
@@ -287,6 +307,56 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+  // 1B4. Programmatic SEO pages: shareable token cards, public arb leaderboard, /docs guides
+  if (method === 'GET' && pathname.startsWith('/token/')) {
+    const parts = pathname.slice('/token/'.length).split('/').filter(Boolean)
+    const chain = (parts[0] || 'base').toLowerCase()
+    const address = parts[1] || ''
+    const valid = /^0x[0-9a-fA-F]{40}$/.test(address) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)
+    if (!valid || parts.length !== 2) {
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(renderTokenPageHtml(origin, chain, address || 'invalid', null, 'invalid token address or unsupported path'))
+      return
+    }
+    const cacheKey = `token:${chain}:${address.toLowerCase()}`
+    const { report, error } = await seoCached(cacheKey, 5 * 60_000, async () => {
+      try {
+        return { report: await fetchAlphaScanReport(address, chain), error: null }
+      } catch (err) {
+        return { report: null, error: err?.message || String(err) }
+      }
+    })
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderTokenPageHtml(origin, chain, address, report, error))
+    return
+  }
+
+  if (method === 'GET' && pathname === '/arb') {
+    const { scan, error } = await seoCached('arb-leaderboard', 5 * 60_000, async () => {
+      try {
+        return { scan: await fetchPredictionArbScan({ limit: 15 }), error: null }
+      } catch (err) {
+        return { scan: null, error: err?.message || String(err) }
+      }
+    })
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderArbLeaderboardHtml(origin, scan, error))
+    return
+  }
+
+  if (method === 'GET' && pathname.startsWith('/docs/')) {
+    const slug = pathname.slice('/docs/'.length).replace(/\/+$/, '')
+    const html = DOCS_GUIDE_SLUGS.includes(slug) ? renderDocsGuideHtml(origin, slug) : null
+    if (!html) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(`Unknown guide. Available: ${DOCS_GUIDE_SLUGS.map((s) => `/docs/${s}`).join(', ')}`)
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(html)
+    return
+  }
+
   // 1B3. Crawler plumbing: robots.txt + sitemap.xml (indexable tools/funnels, AI bots explicitly allowed)
   if (method === 'GET' && pathname === '/robots.txt') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
@@ -297,6 +367,9 @@ Allow: /paywall
 Allow: /topup
 Allow: /llms.txt
 Allow: /openapi.json
+Allow: /arb
+Allow: /token/
+Allow: /docs/
 Allow: /s/
 Disallow: /v1/
 Disallow: /ws/
@@ -323,7 +396,11 @@ Sitemap: ${origin}/sitemap.xml
 
   if (method === 'GET' && pathname === '/sitemap.xml') {
     const today = new Date().toISOString().slice(0, 10)
-    const urls = ['/', '/scan', '/x402-tester', '/paywall', '/topup', '/llms.txt', '/openapi.json']
+    const urls = [
+      '/', '/scan', '/x402-tester', '/paywall', '/topup', '/arb', '/llms.txt', '/openapi.json',
+      '/token/base/0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+      ...DOCS_GUIDE_SLUGS.map((s) => `/docs/${s}`),
+    ]
     res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' })
     res.end(`<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
