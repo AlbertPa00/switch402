@@ -3793,7 +3793,7 @@ async function handleRemoteMcp(req, res, ctx) {
       result: {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'switch402-remote-mcp', version: '0.2.0' },
+        serverInfo: { name: 'switch402-remote-mcp', version: '0.3.0' },
       },
     })
     return
@@ -4483,7 +4483,7 @@ async function handleCreatorMcp(req, res, handle, ctx) {
       result: {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: `switch402-creator-${handle}`, version: '0.2.0' },
+        serverInfo: { name: `switch402-creator-${handle}`, version: '0.3.0' },
       },
     })
     return

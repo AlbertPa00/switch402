@@ -915,7 +915,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
     openapi: '3.1.0',
     info: {
       title: 'Switch406 — Stateless Agent APIs, LLM/Image Gateway & Creator Paywalls',
-      version: '0.2.0',
+      version: '0.3.0',
       description:
         'High-margin A2A inference, Polymarket/Kalshi arb scanner, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with Stripe Card, x402 v2 Base USDC, and Lightning settlement.',
       contact: {
