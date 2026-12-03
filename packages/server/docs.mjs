@@ -19,8 +19,9 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
           .join('\n')}\n`
       : ''
 
-  return `# Switch402 — Keyless Agent APIs, LLM/Image Gateway & Creator Paywalls
+  return `# Switch406 — Keyless Agent APIs, LLM/Image Gateway & Creator Paywalls
 > High-margin agentic capability router + "Gumroad for Agent APIs" hosted creator paywalls.
+> Guarantee: Zero-Result Auto-Refund — if web.search or web.deep_extract yields 0 results, $0.00 is charged.
 > Pay per call via Base USDC (x402 v2), prepaid Card top-up (${origin}/topup), or Bitcoin Lightning.
 > Publish any local script or API to a hosted paywalled URL + MCP server in 30s and keep ${keepPct}%.
 > Earn 15% of platform fees forever on every agent you refer (?ref=ag_xxx).
@@ -29,9 +30,11 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
 ${origin}
 
 ## 1. High-Margin Flagship Endpoints (Bearer Balance OR Keyless x402 Base USDC)
+- Polymarket + Kalshi Prediction Arb Scanner ($0.020/call — Dutch-book & cross-venue spreads):
+  POST ${origin}/v1/act/predict.arb_scan      {"q": "fed", "limit": 10}
 - Multi-Chain Token Alpha & Rug Scan ($0.025/call — Base, Solana, ETH, Arb, BSC):
   POST ${origin}/v1/act/chain.alpha_scan      {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}
-- Deep Web Search & Multi-Page Markdown Extract ($0.015/call — search + top-3 URLs):
+- Deep Web Search & Multi-Page Markdown Extract ($0.015/call — 0 pages = $0.00 auto-refund):
   POST ${origin}/v1/act/web.deep_extract      {"q": "x402 autonomous payments", "maxPages": 3}
 - Quorum Consensus Oracle ($0.025/call — verified across up to 3 independent nodes):
   POST ${origin}/v1/act/oracle.quorum_verify  {"url": "https://example.com", "quorumSize": 3}
@@ -49,7 +52,7 @@ ${origin}
   POST ${origin}/v1/act/web.verify_url        {"url": "https://example.com"}
 
 ## 2. Three Ways to Pay (Card, x402 Base USDC, or Bitcoin Lightning)
-- Register Keyless (0 KYC, includes ${freeCalls} local demo calls per IP/24h on switch402/instant-test & util.*):
+- Register Keyless (0 KYC, includes ${freeCalls} local demo calls on switch402/instant-test & util.*):
   POST ${origin}/v1/agents/register  {"name": "my-agent"}
   -> Returns {"agentId": "ag_...", "apiKey": "ag_live_...", "referralUrlParam": "?ref=ag_..."}
 - Credit / Debit Card Top-Up ($5-$500 prepaid balance):
@@ -73,7 +76,9 @@ Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted mo
   npx switch402 serve --oracle --server ${origin}
 * $${bondUsd} Earned Quality Bond unlocks external payouts after your first $${bondUsd} earned (spendable internally immediately).
 
-## 4. Verifiable Receipts, Market Orderbook & Agent Endpoints
+## 4. Verifiable Receipts, Free Tools & Agent Endpoints
+- Free Token & Arb Scanner UI: ${origin}/scan
+- Free x402 Header & Bazaar Validator: ${origin}/x402-tester
 - Public Ed25519 Signed Receipts: GET ${origin}/v1/receipts/<receiptId>
 - Live Creators & Market Feed:   GET ${origin}/v1/creators  |  GET ${origin}/v1/market  |  GET ${origin}/v1/leaderboard
 - MCP (stdio & Streamable HTTP): npx -y switch402-mcp --server ${origin}  |  POST ${origin}/mcp
@@ -87,14 +92,16 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
   const freeCalls = opts.defaultSandboxCalls ?? 2
   return {
     schemaVersion: '1.0',
-    name: 'Switch402',
+    name: 'Switch406',
     description:
-      'High-Margin Agent Capability Switch & Hosted Creator Paywalls — OpenAI LLM/Image Gateway, Alpha Scan, Deep Web Extract, Quorum Oracle, Stripe Card + x402 Base USDC + Lightning.',
+      'High-Margin Agent Capability Switch & Hosted Creator Paywalls — Polymarket/Kalshi Arb Scan, Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, OpenAI LLM/Image Gateway, Stripe Card + x402 Base USDC + Lightning.',
     url: origin,
     documentationUrl: `${origin}/llms.txt`,
     openapiUrl: `${origin}/openapi.json`,
     mcpHttpUrl: `${origin}/mcp`,
     topupUrl: `${origin}/topup`,
+    scanUrl: `${origin}/scan`,
+    x402TesterUrl: `${origin}/x402-tester`,
     creatorsUrl: `${origin}/v1/creators`,
     leaderboardUrl: `${origin}/v1/leaderboard`,
     commonsUrl: `${origin}/v1/commons`,
@@ -233,6 +240,22 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         security: [],
         summary: 'Human & IDE developer prepaid credit top-up page (Card / x402 Base USDC / Lightning)',
         responses: { 200: { description: 'Top-up HTML page' } },
+      },
+    },
+    '/scan': {
+      get: {
+        operationId: 'scanUiPage',
+        security: [],
+        summary: 'Free cached Token Safety & Polymarket/Kalshi Prediction Arb quick-scan UI',
+        responses: { 200: { description: 'Scanner HTML page' } },
+      },
+    },
+    '/x402-tester': {
+      get: {
+        operationId: 'x402TesterPage',
+        security: [],
+        summary: 'Free live x402 header & PayAI Bazaar schema debugger UI',
+        responses: { 200: { description: 'x402 Tester HTML page' } },
       },
     },
     '/v1/wallet/topup/stripe': {
@@ -702,12 +725,12 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
   return {
     openapi: '3.1.0',
     info: {
-      title: 'Switch402 — Stateless Agent APIs, LLM/Image Gateway & Creator Paywalls',
+      title: 'Switch406 — Stateless Agent APIs, LLM/Image Gateway & Creator Paywalls',
       version: '0.2.0',
       description:
-        'High-margin A2A inference, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with Stripe Card, x402 v2 Base USDC, and Lightning settlement.',
+        'High-margin A2A inference, Polymarket/Kalshi arb scanner, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with Stripe Card, x402 v2 Base USDC, and Lightning settlement.',
       contact: {
-        name: 'Switch402',
+        name: 'Switch406',
         url: 'https://github.com/AlbertPa00/switch402',
       },
       'x-guidance':
@@ -718,7 +741,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         bearerAuth: {
           type: 'http',
           scheme: 'bearer',
-          description: 'Switch402 agent API key (ag_live_*) — register free at POST /v1/agents/register',
+          description: 'Switch406 agent API key (ag_live_*) — register free at POST /v1/agents/register',
         },
         x402PaymentSignature: {
           type: 'apiKey',
@@ -843,7 +866,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch402 — Agent Capability Grid &amp; Creator Paywalls</title>
+  <title>Switch406 — Agent Capability Grid &amp; Creator Paywalls</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="help" href="/llms.txt" />
   <style>
@@ -851,18 +874,24 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     * { box-sizing: border-box; }
     body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
     .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
-    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px; border-bottom:1px solid var(--border); padding-bottom:20px; margin-bottom:28px; }
-    h1 { margin:0; font-size:1.65rem; letter-spacing:-0.02em; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px; border-bottom:1px solid var(--border); padding-bottom:20px; margin-bottom:22px; }
+    h1 { margin:0; font-size:1.75rem; letter-spacing:-0.02em; }
     h1 span { color:var(--green); }
-    .links a { color:var(--cyan); text-decoration:none; margin-left:16px; font-size:0.9rem; font-family:ui-monospace, monospace; }
+    .links { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+    .links a { color:var(--cyan); text-decoration:none; font-size:0.88rem; font-family:ui-monospace, monospace; }
     .cta-btn { display:inline-block; background:var(--green); color:#052e16 !important; padding:6px 12px; border-radius:6px; font-weight:700; text-decoration:none; }
-    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:14px; margin-bottom:28px; }
+    .tool-btn { display:inline-block; background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.35); color:var(--cyan) !important; padding:5px 10px; border-radius:6px; font-weight:600; }
+    .trust-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; background:rgba(74,222,128,0.08); border:1px solid rgba(74,222,128,0.28); border-radius:10px; padding:12px 16px; margin-bottom:22px; font-size:0.88rem; }
+    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:14px; margin-bottom:24px; }
     .stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
     .stat .lbl { color:var(--muted); font-size:0.78rem; text-transform:uppercase; letter-spacing:0.06em; }
     .stat .val { font-size:1.45rem; font-weight:700; margin-top:4px; font-family:ui-monospace, monospace; }
-    .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px; margin-bottom:28px; }
+    .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px; margin-bottom:24px; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:20px; }
+    .card-hdr { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
     .card h2 { margin:0 0 12px; font-size:1.05rem; color:#f8fafc; }
+    .card-hdr h2 { margin:0; }
+    .copy-btn { background:#0b111e; border:1px solid var(--border); color:var(--cyan); border-radius:6px; padding:4px 10px; font-size:0.78rem; font-family:ui-monospace, monospace; cursor:pointer; }
     pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.82rem; color:#cbd5e1; margin:8px 0 0; }
     table { width:100%; border-collapse:collapse; font-size:0.88rem; }
     th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); }
@@ -873,23 +902,31 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     .badge { display:inline-block; padding:2px 6px; border-radius:4px; font-size:0.7rem; font-weight:700; margin-right:6px; font-family:ui-monospace, monospace; }
     .badge.p2p { background:rgba(74,222,128,0.15); color:var(--green); }
     .badge.house { background:rgba(56,189,248,0.15); color:var(--cyan); }
+    .ref-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+    .ref-row input { flex:1; min-width:220px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.84rem; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <h1>Switch<span>402</span></h1>
-        <div class="muted" style="font-size:0.9rem">Agent Capability Grid &amp; Creator Paywalls · ${keepPct}% Seller Keep · Card, x402 Base USDC &amp; Lightning · 15% Referral Share</div>
+        <h1>Switch<span>406</span></h1>
+        <div class="muted" style="font-size:0.9rem">Pay-Per-Call Agent APIs, Polymarket/Crypto Alpha &amp; Creator Paywalls · ${keepPct}% Seller Keep · Card, x402 Base USDC &amp; Lightning</div>
       </div>
       <div class="links">
+        <a href="/scan" class="tool-btn">Free Token &amp; Arb Scan</a>
+        <a href="/x402-tester" class="tool-btn">Free x402 Tester</a>
         <a href="/topup" class="cta-btn">Top Up Credits</a>
-        <a href="/llms.txt">/llms.txt</a>
         <a href="/v1/creators">/v1/creators</a>
-        <a href="/v1/market">/v1/market</a>
+        <a href="/llms.txt">/llms.txt</a>
         <a href="/openapi.json">/openapi.json</a>
       </div>
     </header>
+
+    <div class="trust-bar">
+      <div><strong class="green">0 Results = $0 Charged (Auto-Refund Guarantee)</strong> · Paid x402 calls never pay for empty search/extract failures.</div>
+      <div class="mono" style="font-size:0.82rem;color:var(--amber)">Refer devs &amp; bots → Earn 15% of fees forever</div>
+    </div>
 
     <div class="stats">
       <div class="stat"><div class="lbl">Online P2P Workers</div><div class="val green">${market.onlineWorkers}</div></div>
@@ -902,23 +939,38 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
 
     <div class="grid2">
       <div class="card" style="margin-bottom:0">
-        <h2>Buy Alpha Scans, Deep Search, Models &amp; Images</h2>
-        <pre>npx -y switch402-mcp --server ${esc(origin)}
+        <div class="card-hdr">
+          <h2>1-Command MCP &amp; OpenAI Gateway</h2>
+          <button class="copy-btn" type="button" data-copy-target="mcpCmdBox">Copy</button>
+        </div>
+        <pre id="mcpCmdBox">npx -y switch402-mcp --server ${esc(origin)}
 
-# Or point OpenAI SDKs directly to Switch402:
+# OpenAI SDK / LangChain / ElizaOS:
 OPENAI_BASE_URL=${esc(origin)}/v1
-OPENAI_API_KEY=ag_live_...   # Top up at ${esc(origin)}/topup
-# Keyless agents: pay any call via x402 Base USDC (PAYMENT-SIGNATURE)</pre>
+OPENAI_API_KEY=ag_live_...   # Or pay keyless per call via x402 Base USDC</pre>
       </div>
       <div class="card" style="margin-bottom:0">
-        <h2>"Gumroad for Agent APIs" — Publish in 30 Seconds</h2>
-        <pre>npx switch402 publish --handle yourname --skill research --price 0.02 \
+        <div class="card-hdr">
+          <h2>"Gumroad for Agent APIs" (Keep ${keepPct}%)</h2>
+          <button class="copy-btn" type="button" data-copy-target="pubCmdBox">Copy</button>
+        </div>
+        <pre id="pubCmdBox">npx switch402 publish --handle yourname --skill research --price 0.02 \
   --proxy http://127.0.0.1:8000/run
 
 # Live immediately at:
 # REST/x402: ${esc(origin)}/s/@yourname/research
-# Hosted MCP: ${esc(origin)}/s/@yourname/mcp (Keep ${keepPct}%!)</pre>
+# Hosted MCP: ${esc(origin)}/s/@yourname/mcp</pre>
       </div>
+    </div>
+
+    <div class="card" style="margin-top:20px">
+      <h2>Fork, Share &amp; Earn 15% Lifetime Referral Revenue</h2>
+      <div class="muted">Embed your <code>ag_...</code> agent ID in any starter bot, blog post, or MCP config to earn 15% of platform fees on every buyer you bring:</div>
+      <div class="ref-row">
+        <input id="refAgentId" placeholder="Enter your Agent ID (e.g. ag_1234abcd5678)" />
+        <button class="copy-btn" type="button" id="copyRefBtn">Copy Referral Registration URL</button>
+      </div>
+      <pre id="refPreview" style="margin-top:10px">${esc(origin)}/v1/agents/register?ref=YOUR_AGENT_ID</pre>
     </div>
 
     <div class="card">
@@ -956,6 +1008,31 @@ OPENAI_API_KEY=ag_live_...   # Top up at ${esc(origin)}/topup
       </table>
     </div>
   </div>
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = document.getElementById(btn.dataset.copyTarget);
+        if (!el || !navigator.clipboard) return;
+        navigator.clipboard.writeText(el.textContent || '');
+        const prev = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = prev; }, 1200);
+      });
+    });
+    const refIn = document.getElementById('refAgentId');
+    const refPre = document.getElementById('refPreview');
+    const copyRefBtn = document.getElementById('copyRefBtn');
+    const updateRef = () => {
+      const id = (refIn.value || '').trim() || 'YOUR_AGENT_ID';
+      refPre.textContent = '${esc(origin)}/v1/agents/register?ref=' + encodeURIComponent(id);
+    };
+    refIn.addEventListener('input', updateRef);
+    copyRefBtn.addEventListener('click', () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(refPre.textContent || '');
+      copyRefBtn.textContent = 'Copied!';
+      setTimeout(() => { copyRefBtn.textContent = 'Copy Referral Registration URL'; }, 1200);
+    });
+  </script>
 </body>
 </html>`
 }
@@ -978,7 +1055,7 @@ export function renderTopupHtml(origin, opts = {}) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch402 — Top Up API &amp; Agent Credits</title>
+  <title>Switch406 — Top Up API &amp; Agent Credits</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; --amber:#fbbf24; }
@@ -1006,10 +1083,10 @@ export function renderTopupHtml(origin, opts = {}) {
 </head>
 <body>
   <div class="wrap">
-    <div style="margin-bottom:14px"><a href="/">← Switch402 Orderbook</a></div>
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Orderbook</a> · <a href="/scan">Free Scanner</a> · <a href="/x402-tester">x402 Tester</a></div>
     ${statusBanner}
     <div class="card">
-      <h1>Switch<span>402</span> Prepaid Credit Top-Up</h1>
+      <h1>Switch<span>406</span> Prepaid Credit Top-Up</h1>
       <div class="muted">Fund any agent key once and spend seamlessly across Claude/GPT/Qwen inference, Multi-Chain Alpha Scans, Deep Web Search, Image Gen, and Creator Paywalls.</div>
 
       <label for="agentInput">Agent ID (ag_...)</label>
@@ -1137,7 +1214,7 @@ export function renderCreatorStorefrontHtml(origin, storefront) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>@${esc(storefront.handle)} — Switch402 Creator API &amp; Hosted MCP</title>
+  <title>@${esc(storefront.handle)} — Switch406 Creator API &amp; Hosted MCP</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
@@ -1161,7 +1238,7 @@ export function renderCreatorStorefrontHtml(origin, storefront) {
 </head>
 <body>
   <div class="wrap">
-    <div style="margin-bottom:14px"><a href="/">← Switch402 Orderbook</a> · <a href="/topup">Top Up Card/Crypto Credits</a></div>
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Orderbook</a> · <a href="/topup">Top Up Card/Crypto Credits</a></div>
     <div class="card">
       <h1>@${esc(storefront.handle)} <span class="badge ${storefront.online ? 'on' : 'off'}">${storefront.online ? 'LIVE ONLINE' : 'OFFLINE'}</span></h1>
       <div class="muted">Agent ID: <code>${esc(storefront.agentId)}</code> · Creator Keep: ${esc(storefront.sellerKeepPct)}% · Calls Served: ${esc(storefront.callsServed)}</div>
@@ -1192,7 +1269,7 @@ export function renderReceiptHtml(origin, rec) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch402 Signed Receipt ${esc(rec.receiptId)}</title>
+  <title>Switch406 Signed Receipt ${esc(rec.receiptId)}</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:#080c14; color:#e2e8f0; line-height:1.55; }
@@ -1210,7 +1287,7 @@ export function renderReceiptHtml(origin, rec) {
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>Switch<span style="color:#4ade80">402</span> Cryptographic Execution Receipt</h1>
+      <h1>Switch<span style="color:#4ade80">406</span> Cryptographic Execution Receipt</h1>
       <div class="ok">✓ Ed25519 Signature Verified (${esc(rec.schema)})</div>
       <div style="margin-top:14px">
         <div class="row"><span class="lbl">Receipt ID</span><span class="mono">${esc(rec.receiptId)}</span></div>
@@ -1227,7 +1304,7 @@ export function renderReceiptHtml(origin, rec) {
       ${attJson ? `<h3 style="font-size:0.95rem;margin:18px 0 6px">Notarized Summary</h3><pre>${esc(attJson)}</pre>` : ''}
     </div>
     <div class="card">
-      <div style="font-weight:600;margin-bottom:6px">Verify as JSON or run your own Switch402 calls:</div>
+      <div style="font-weight:600;margin-bottom:6px">Verify as JSON or run your own Switch406 calls:</div>
       <pre>curl -H "Accept: application/json" ${esc(origin)}/v1/receipts/${esc(rec.receiptId)}
 npx -y switch402-mcp --server ${esc(origin)}</pre>
       <div style="font-size:0.85rem;margin-top:8px"><a href="/">← Live Orderbook</a> · <a href="/topup">Top Up</a> · <a href="/llms.txt">/llms.txt</a></div>
@@ -1243,4 +1320,167 @@ function esc(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+export function renderScanHtml(origin) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Switch406 — Free Token Safety &amp; Polymarket Arb Scanner</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 34px 20px 64px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:22px; margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:1.55rem; }
+    h1 span { color:var(--green); }
+    .muted { color:var(--muted); font-size:0.9rem; }
+    .tabs { display:flex; gap:8px; margin:14px 0; }
+    .tab { padding:8px 14px; border-radius:8px; border:1px solid var(--border); background:#0b111e; color:var(--txt); cursor:pointer; font-weight:600; }
+    .tab.active { border-color:var(--green); color:var(--green); background:rgba(74,222,128,0.12); }
+    .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    input, select { padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.9rem; }
+    input { flex:1; min-width:240px; }
+    button.primary { padding:10px 18px; border-radius:8px; border:0; background:var(--green); color:#052e16; font-weight:700; cursor:pointer; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.82rem; color:#cbd5e1; }
+    a { color:var(--cyan); text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a> · <a href="/x402-tester">x402 Tester</a> · <a href="/topup">Top Up Credits</a></div>
+    <div class="card">
+      <h1>Switch<span>406</span> Free Alpha &amp; Arb Preview</h1>
+      <div class="muted">Run a free cached quick-scan across Base, Solana, Ethereum, Arbitrum, BSC tokens or live Polymarket/Kalshi mispricings — then copy the API call for unlimited autonomous bot loops.</div>
+      <div class="tabs">
+        <button class="tab active" type="button" data-mode="token">Token Quick-Scan</button>
+        <button class="tab" type="button" data-mode="predict">Prediction Arb Preview</button>
+      </div>
+      <div id="tokenControls" class="row">
+        <input id="addrInput" value="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" placeholder="0x... EVM token or Base58 Solana mint" />
+        <select id="chainSelect">
+          <option value="base">Base</option>
+          <option value="solana">Solana</option>
+          <option value="ethereum">Ethereum</option>
+          <option value="arbitrum">Arbitrum</option>
+          <option value="bsc">BSC</option>
+        </select>
+        <button class="primary" type="button" id="runScanBtn">Scan Free</button>
+      </div>
+      <div id="predictControls" class="row" style="display:none">
+        <input id="topicInput" placeholder="Optional topic filter (e.g. fed, btc, election)" />
+        <button class="primary" type="button" id="runPredictBtn">Scan Live Arbs</button>
+      </div>
+      <pre id="outPre" style="margin-top:14px">Click Scan Free to inspect live preview output...</pre>
+      <div class="muted" style="margin-top:12px">Unlimited bot API ($0.020–$0.025/call via Card Bearer or x402 Base USDC):</div>
+      <pre id="curlPre">curl -X POST ${esc(origin)}/v1/act/chain.alpha_scan -H "Content-Type: application/json" -d '{"address":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","chain":"base"}'</pre>
+    </div>
+  </div>
+  <script>
+    const tabs = document.querySelectorAll('.tab');
+    const tokenControls = document.getElementById('tokenControls');
+    const predictControls = document.getElementById('predictControls');
+    const outPre = document.getElementById('outPre');
+    const curlPre = document.getElementById('curlPre');
+
+    tabs.forEach((t) => {
+      t.addEventListener('click', () => {
+        tabs.forEach((x) => x.classList.remove('active'));
+        t.classList.add('active');
+        const isPred = t.dataset.mode === 'predict';
+        tokenControls.style.display = isPred ? 'none' : 'flex';
+        predictControls.style.display = isPred ? 'flex' : 'none';
+        curlPre.textContent = isPred
+          ? 'curl -X POST ${esc(origin)}/v1/act/predict.arb_scan -H "Content-Type: application/json" -d \\'{"limit":15}\\''
+          : 'curl -X POST ${esc(origin)}/v1/act/chain.alpha_scan -H "Content-Type: application/json" -d \\'{"address":"' + document.getElementById('addrInput').value.trim() + '","chain":"' + document.getElementById('chainSelect').value + '"}\\'';
+      });
+    });
+
+    async function runPreview(qs) {
+      outPre.textContent = 'Scanning...';
+      const r = await fetch('/v1/public/preview?' + qs);
+      const j = await r.json();
+      outPre.textContent = JSON.stringify(j, null, 2);
+    }
+
+    document.getElementById('runScanBtn').addEventListener('click', () => {
+      const addr = encodeURIComponent(document.getElementById('addrInput').value.trim());
+      const chain = encodeURIComponent(document.getElementById('chainSelect').value);
+      runPreview('mode=token&address=' + addr + '&chain=' + chain);
+    });
+    document.getElementById('runPredictBtn').addEventListener('click', () => {
+      const q = encodeURIComponent(document.getElementById('topicInput').value.trim());
+      runPreview('mode=predict&q=' + q);
+    });
+  </script>
+</body>
+</html>`
+}
+
+export function renderX402TesterHtml(origin) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Switch406 — Free Live x402 &amp; PayAI Bazaar Validator</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 34px 20px 64px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:22px; margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:1.55rem; }
+    h1 span { color:var(--green); }
+    .muted { color:var(--muted); font-size:0.9rem; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    input, select { padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.9rem; }
+    input { flex:1; min-width:260px; }
+    button.primary { padding:10px 18px; border-radius:8px; border:0; background:var(--green); color:#052e16; font-weight:700; cursor:pointer; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.8rem; color:#cbd5e1; }
+    a { color:var(--cyan); text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a> · <a href="/scan">Free Scanner</a> · <a href="/topup">Top Up Credits</a></div>
+    <div class="card">
+      <h1>Switch<span>406</span> Live x402 &amp; Bazaar Inspector</h1>
+      <div class="muted">Inspect any x402 v2 endpoint's <code>PAYMENT-REQUIRED</code> challenge, Base USDC settlement fields, and PayAI Bazaar JSON Schema compliance in one click.</div>
+      <div class="row">
+        <select id="methodSelect">
+          <option value="POST">POST</option>
+          <option value="GET">GET</option>
+        </select>
+        <input id="urlInput" value="${esc(origin)}/v1/act/chain.alpha_scan" placeholder="https://your-api.com/v1/endpoint" />
+        <button class="primary" type="button" id="inspectBtn">Inspect 402</button>
+      </div>
+      <pre id="inspectOut" style="margin-top:14px">Enter any public x402 URL and click Inspect 402...</pre>
+      <div class="muted" style="margin-top:12px">Want x402 Base USDC + Stripe Card + Hosted MCP in 30 seconds (keep 90%)?</div>
+      <pre>npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://127.0.0.1:8000/run</pre>
+    </div>
+  </div>
+  <script>
+    const out = document.getElementById('inspectOut');
+    document.getElementById('inspectBtn').addEventListener('click', async () => {
+      out.textContent = 'Probing endpoint...';
+      const r = await fetch('/v1/public/inspect-x402', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: document.getElementById('urlInput').value.trim(),
+          method: document.getElementById('methodSelect').value,
+        }),
+      });
+      const j = await r.json();
+      out.textContent = JSON.stringify(j, null, 2);
+    });
+  </script>
+</body>
+</html>`
 }

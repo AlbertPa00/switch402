@@ -1516,5 +1516,16 @@ export function buildPublicAttestationSummary(skill, out) {
       fetchedUtc: out.fetchedUtc,
     }
   }
+  if (skill === 'predict.arb_scan') {
+    return {
+      query: out.query,
+      scannedPolymarketEvents: out.scannedPolymarketEvents,
+      scannedKalshiEvents: out.scannedKalshiEvents,
+      multiOutcomeArbsCount: out.multiOutcomeArbs?.length || 0,
+      crossVenueMatchesCount: out.crossVenueMatches?.length || 0,
+      wideSpreadCount: out.wideSpreadOpportunities?.length || 0,
+      fetchedUtc: out.fetchedUtc,
+    }
+  }
   return null
 }

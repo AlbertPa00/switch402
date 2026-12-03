@@ -21,9 +21,11 @@ import { evaluateQuorumConsensus } from '../packages/server/router.mjs'
 import { SwitchWorker, createHttpProxyHandler } from '../packages/cli/worker.mjs'
 import {
   parseDuckDuckGoLiteResults,
+  parseDuckDuckGoHtmlResults,
   buildTokenReport,
   buildAlphaScanReport,
   buildDeepExtractOutput,
+  buildPredictionArbScan,
   computeTradeSignalFromCandles,
   normalizeMarketSymbol,
   canonicalJsonString,
@@ -507,7 +509,8 @@ test('4. Meta-MCP stdio server full JSON-RPC handshake & live capability executi
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
     const listRes = await waitForId(2)
-    assert.equal(listRes.result.tools.length, 20)
+    assert.equal(listRes.result.tools.length, 21)
+    assert.ok(listRes.result.tools.some((t) => t.name === 'predict_arb_scan'))
 
     child.stdin.write(
       `${JSON.stringify({
@@ -1983,6 +1986,134 @@ test('13. Phase 3 Creator Paywall (/s/@handle/:skill), --proxy localhost tunnel,
     await app.close()
     await new Promise((r) => localApp.close(r))
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('14. Switch406 growth engine: PayAI Bazaar v2 schema, predict.arb_scan, auto-refund on empty search & free /scan + /x402-tester funnels', async () => {
+  // 14A. Pure offline verification of buildPredictionArbScan & parseDuckDuckGoHtmlResults
+  const htmlSample = `
+    <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fx402.org%2Fdocs">x402 Docs</a>
+    <a class="result__snippet">Open payment standard for agents.</a></div>
+  `
+  const parsedDdg = parseDuckDuckGoHtmlResults(htmlSample, 5)
+  assert.equal(parsedDdg.length, 1)
+  assert.equal(parsedDdg[0].url, 'https://x402.org/docs')
+
+  const arbOut = buildPredictionArbScan({
+    polymarketEvents: [
+      {
+        title: 'Fed Interest Rate Cut December',
+        slug: 'fed-rate-cut-dec',
+        volume24hr: 500000,
+        negRisk: true,
+        markets: [
+          { question: 'Cut 25 bps', outcomePrices: '["0.40", "0.60"]', volume24hr: 200000, liquidityNum: 50000, spread: 0.02 },
+          { question: 'Hold steady', outcomePrices: '["0.52", "0.48"]', volume24hr: 200000, liquidityNum: 50000, spread: 0.005 },
+        ],
+      },
+      {
+        title: 'Bitcoin above 150k by December',
+        slug: 'btc-150k',
+        volume24hr: 250000,
+        negRisk: false,
+        markets: [
+          { question: 'Bitcoin reach 150k December', outcomePrices: '["0.35", "0.65"]', volume24hr: 250000, liquidityNum: 40000, spread: 0.03 },
+        ],
+      },
+    ],
+    kalshiEvents: [
+      {
+        title: 'Bitcoin above 150k in December',
+        markets: [
+          { ticker: 'KXBTC150K', title: 'Bitcoin reach 150k December', yes_bid_dollars: '0.43', yes_ask_dollars: '0.47' },
+        ],
+      },
+    ],
+    minVolume24hUsd: 5000,
+    minLiquidityUsd: 2000,
+    limit: 10,
+  })
+  assert.equal(arbOut.multiOutcomeArbs[0].action, 'underround_buy_all_yes')
+  assert.equal(arbOut.multiOutcomeArbs[0].sumYesProb, 0.92)
+  assert.equal(arbOut.wideSpreadOpportunities[0].spreadBps, 300)
+  assert.equal(arbOut.crossVenueMatches[0].kalshiTicker, 'KXBTC150K')
+  assert.equal(arbOut.crossVenueMatches[0].crossVenueEdgeBps, 1000)
+
+  // 14B. Server integration: Bazaar v2 schema, auto-refund on empty search, Switch406 UI, /scan, /x402-tester & inspect-x402 SSRF guard
+  const app = createSwitchServer({
+    heartbeatEnabled: false,
+    allowLoopbackInspectorForTest: true,
+    searchFn: async () => [],
+  })
+  const { url } = await app.listen(0)
+
+  try {
+    // PayAI Bazaar v2 challenge schema check
+    const chalRes = await postJson(`${url}/v1/act/chain.alpha_scan`, { address: `0x${'2'.repeat(40)}` })
+    assert.equal(chalRes.status, 402)
+    const chalHdr = JSON.parse(Buffer.from(chalRes.headers['payment-required'], 'base64').toString('utf8'))
+    assert.equal(chalHdr.extensions.bazaar.info.input.type, 'http')
+    assert.equal(chalHdr.extensions.bazaar.info.input.method, 'POST')
+    assert.equal(chalHdr.extensions.bazaar.info.input.bodyType, 'json')
+    assert.equal(chalHdr.extensions.bazaar.schema.$schema, 'https://json-schema.org/draft/2020-12/schema')
+    assert.ok(chalHdr.extensions.bazaar.schema.required.includes('input'))
+
+    // predict.arb_scan challenge price ($0.020 -> 20000 atomic)
+    const predChal = await postJson(`${url}/v1/act/predict.arb_scan`, { limit: 5 })
+    assert.equal(predChal.status, 402)
+    assert.equal(predChal.body.accepts[0].amount, '20000')
+
+    // Auto-refund when search returns 0 results -> balance stays $1.000000 & ledger balanced
+    const buyer = (await postJson(`${url}/v1/agents/register`, { name: 'refund-tester' })).body
+    app.ledger.deposit({ agentId: buyer.agentId, amountNano: usdToNano('1.00'), txId: 'refund-seed-1' })
+    const emptyExtract = await postJson(
+      `${url}/v1/act/web.deep_extract`,
+      { q: 'nonexistent' },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(emptyExtract.status, 502)
+    assert.match(emptyExtract.body.error, /auto-refunded/i)
+    const me = await fetch(`${url}/v1/agents/me`, { headers: { Authorization: `Bearer ${buyer.apiKey}` } }).then((r) =>
+      r.json()
+    )
+    assert.equal(me.spendableUsd, '1.000000')
+
+    // Rebrand Switch406 & free funnel pages (/scan, /x402-tester, /v1/public/inspect-x402)
+    const homeHtml = await fetch(url, { headers: { Accept: 'text/html' } }).then((r) => r.text())
+    assert.match(homeHtml, /Switch<span>406<\/span>/)
+    const manifest = await fetch(`${url}/.well-known/agent.json`).then((r) => r.json())
+    assert.equal(manifest.name, 'Switch406')
+
+    const scanRes = await fetch(`${url}/scan`)
+    assert.equal(scanRes.status, 200)
+    const testerRes = await fetch(`${url}/x402-tester`)
+    assert.equal(testerRes.status, 200)
+
+    const ssrfBlocked = await postJson(`${url}/v1/public/inspect-x402`, {
+      url: 'http://169.254.169.254/latest/meta-data/',
+      method: 'GET',
+    })
+    assert.equal(ssrfBlocked.status, 400)
+
+    const inspected = await postJson(`${url}/v1/public/inspect-x402`, {
+      url: `${url}/v1/act/predict.arb_scan`,
+      method: 'POST',
+    })
+    assert.equal(inspected.status, 200)
+    assert.equal(inspected.body.checks.returned402, true)
+    assert.equal(inspected.body.checks.isX402V2, true)
+    assert.equal(inspected.body.checks.hasBazaarInputExample, true)
+    assert.equal(inspected.body.checks.hasBazaarJsonSchema2020, true)
+
+    // Remote /mcp advertises predict_arb_scan
+    const mcpTools = await postJson(`${url}/mcp`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    const toolNames = mcpTools.body.result.tools.map((t) => t.name)
+    assert.ok(toolNames.includes('predict_arb_scan'))
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
   }
 })
 

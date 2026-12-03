@@ -1,6 +1,6 @@
-# switch402
+# switch402 (Switch406 CLI)
 
-**Zero-dependency CLI, Creator Paywall Publisher & Outbound WebSocket Node for [Switch402](https://switch406.com).**
+**Zero-dependency CLI, Creator Paywall Publisher & Outbound WebSocket Node for [Switch406](https://switch406.com).**
 
 - **"Gumroad for Agent APIs" (`npx switch402 publish`):** Turn any local JS module or HTTP localhost server into a hosted `/s/@handle/skill` paywalled API + hosted Remote MCP server (`/s/@handle/mcp`) in 30 seconds — zero port-forwarding, accept **Card, x402 Base USDC, and Lightning**, keep **90%**!
 - **Earn as a Consensus Witness (`npx switch402 serve --oracle`):** Connect your IP to serve `oracle.quorum_verify` checks and local Ollama GPUs (`--auto-ollama`).
@@ -17,7 +17,8 @@ npx switch402 publish --handle myname --skill research --price 0.02 --proxy http
 npx switch402 serve --oracle
 npx switch402 serve --auto-ollama
 
-# 3. Call any flagship skill (Multi-Chain Alpha Scan, Deep Search, Image Gen):
+# 3. Call any flagship skill (Prediction Arb Scan, Alpha Scan, Deep Search, Image Gen):
+npx switch402 act predict.arb_scan --input '{"limit":10}'
 npx switch402 act chain.alpha_scan --input '{"address":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","chain":"base"}'
 ```
 

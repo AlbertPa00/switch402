@@ -1,0 +1,78 @@
+{
+  "name": "Switch406 Autonomous Polymarket Arb & Catalyst Briefing",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://switch406.com/v1/act/predict.arb_scan",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{$env.SWITCH406_API_KEY}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"limit\": 10}"
+      },
+      "name": "Switch406 Predict Arb Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://switch406.com/v1/act/web.deep_extract",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{$env.SWITCH406_API_KEY}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"q\": \"={{$json.output.topMarkets[0].question}}\", \"maxPages\": 2}"
+      },
+      "name": "Switch406 Deep Catalyst Extract",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://switch406.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{$env.SWITCH406_API_KEY}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Summarize the top prediction edge + web catalyst in 3 bullet points.\"}]}"
+      },
+      "name": "Switch406 Frontier LLM Brief",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [920, 300]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": { "main": [[{ "node": "Switch406 Predict Arb Scan", "type": "main", "index": 0 }]] },
+    "Switch406 Predict Arb Scan": { "main": [[{ "node": "Switch406 Deep Catalyst Extract", "type": "main", "index": 0 }]] },
+    "Switch406 Deep Catalyst Extract": { "main": [[{ "node": "Switch406 Frontier LLM Brief", "type": "main", "index": 0 }]] }
+  }
+}

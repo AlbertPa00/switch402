@@ -125,6 +125,7 @@ export class HouseUpstream {
     this.upstreamUrl = (opts.upstreamUrl || '').replace(/\/+$/, '')
     this.upstreamKey = opts.upstreamKey || ''
     this.houseMarginBps = opts.houseMarginBps ?? 2500
+    this.searchFn = typeof opts.searchFn === 'function' ? opts.searchFn : runResilientWebSearch
 
     /** @type {Record<string, { in: string, out: string }>} verified live OpenRouter slugs + split rates */
     this.modelWholesalePer1M = {
@@ -173,6 +174,7 @@ export class HouseUpstream {
       'image.generate': '0.0480',
       'chain.alpha_scan': '0.0200',
       'oracle.quorum_verify': '0.0200',
+      'predict.arb_scan': '0.0160',
     }
 
     this.skillMeta = {
@@ -283,6 +285,19 @@ export class HouseUpstream {
           },
         },
         example: { url: 'https://example.com', quorumSize: 3 },
+      },
+      'predict.arb_scan': {
+        description: 'Live Polymarket + Kalshi prediction-market scanner: Dutch-book multi-outcome sum deviations, cross-venue probability spreads, and wide market-maker spreads',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Optional topic filter (e.g. "fed", "btc", "election")' },
+            minVolume24hUsd: { type: 'number', description: 'Minimum 24h USD volume filter (default 5000)' },
+            minLiquidityUsd: { type: 'number', description: 'Minimum USD liquidity filter (default 2000)' },
+            limit: { type: 'number', description: 'Max opportunities per section (1-30, default 15)' },
+          },
+        },
+        example: { q: 'fed', limit: 10 },
       },
       'image.generate': {
         description: `Generate AI images via unified OpenRouter / OpenAI Images gateway (default ${DEFAULT_IMAGE_MODEL})`,
@@ -738,12 +753,17 @@ export class HouseUpstream {
           throw new Error('web.search requires "q": non-empty search query (max 400 chars)')
         }
         const maxResults = Math.min(Math.max(Number(input.maxResults || 8), 1), 20)
-        const results = await runDuckDuckGoSearch(q, maxResults)
+        const searchOut = await this.searchFn(q, maxResults)
+        const results = Array.isArray(searchOut) ? searchOut : searchOut?.results || []
+        const engine = Array.isArray(searchOut) ? 'resilient-search' : searchOut?.engine || 'resilient-search'
+        if (results.length === 0) {
+          throw new Error('web.search returned 0 results — auto-refunded ($0.00 charged)')
+        }
         return {
           wholesaleNano,
           output: {
             query: q,
-            engine: 'duckduckgo-lite',
+            engine,
             resultCount: results.length,
             results,
             fetchedUtc: new Date().toISOString(),
@@ -761,7 +781,12 @@ export class HouseUpstream {
           Math.max(Number(input.maxCharsPerPage || 4000), 400),
           12_000
         )
-        const searchResults = await runDuckDuckGoSearch(q, 8)
+        const searchOut = await this.searchFn(q, 8)
+        const searchResults = Array.isArray(searchOut) ? searchOut : searchOut?.results || []
+        const engine = Array.isArray(searchOut) ? 'resilient-search' : searchOut?.engine || 'resilient-search'
+        if (searchResults.length === 0) {
+          throw new Error('web.deep_extract extracted 0 pages — auto-refunded ($0.00 charged)')
+        }
         const picked = []
         const seenHosts = new Set()
         for (const r of searchResults) {
@@ -789,10 +814,11 @@ export class HouseUpstream {
                 error: res.reason?.message || 'fetch failed',
               }
         )
-        return {
-          wholesaleNano,
-          output: buildDeepExtractOutput(q, searchResults, extractedPages),
+        const output = buildDeepExtractOutput(q, searchResults, extractedPages, `${engine}+reader`)
+        if (output.pagesExtracted === 0) {
+          throw new Error('web.deep_extract extracted 0 pages — auto-refunded ($0.00 charged)')
         }
+        return { wholesaleNano, output }
       }
 
       case 'chain.token_report': {
@@ -819,6 +845,11 @@ export class HouseUpstream {
           wholesaleNano: imgRes.wholesaleNano,
           output: imgRes.responseObj,
         }
+      }
+
+      case 'predict.arb_scan': {
+        const arbOut = await fetchPredictionArbScan(input)
+        return { wholesaleNano, output: arbOut }
       }
 
       case 'market.quote': {
@@ -1022,22 +1053,177 @@ async function timedSource(name, fn) {
   }
 }
 
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+
+/**
+ * Extract target URL from DuckDuckGo redirect links (`/l/?uddg=...`) or direct http(s) URLs.
+ */
+function normalizeDdgHref(rawHref) {
+  let href = decodeBasicEntities(String(rawHref || '').trim())
+  if (!href) return ''
+  if (href.startsWith('//')) href = `https:${href}`
+  if (href.includes('uddg=')) {
+    try {
+      const u = new URL(href, 'https://html.duckduckgo.com')
+      const target = u.searchParams.get('uddg')
+      if (target) href = target
+    } catch {
+      // keep original href
+    }
+  }
+  if (!/^https?:\/\//i.test(href)) return ''
+  try {
+    const parsed = new URL(href)
+    if (parsed.hostname.endsWith('duckduckgo.com')) return ''
+  } catch {
+    return ''
+  }
+  return href
+}
+
+/**
+ * Parse DuckDuckGo HTML SERP (`html.duckduckgo.com/html/`) into [{position,title,url,snippet}].
+ */
+export function parseDuckDuckGoHtmlResults(html, maxResults = 8) {
+  const text = String(html || '')
+  const results = []
+  const re =
+    /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>|<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>|<td[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/td>/gi
+  let m
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] !== undefined) {
+      if (results.length >= maxResults) break
+      const url = normalizeDdgHref(m[1])
+      if (!url) continue
+      results.push({
+        position: results.length + 1,
+        title: decodeBasicEntities(m[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()),
+        url,
+        snippet: '',
+      })
+    } else if (results.length > 0 && !results[results.length - 1].snippet) {
+      const rawSnip = m[3] !== undefined ? m[3] : m[4] || ''
+      results[results.length - 1].snippet = decodeBasicEntities(
+        rawSnip.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+      )
+    }
+  }
+  return results
+}
+
 async function runDuckDuckGoSearch(q, maxResults = 8) {
   const res = await fetch('https://lite.duckduckgo.com/lite/', {
     method: 'POST',
     headers: {
-      'User-Agent': 'Switch402-Search/1.0 (+https://switch406.com)',
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'en-US,en;q=0.9',
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'text/html',
     },
     body: `q=${encodeURIComponent(q)}`,
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(10_000),
   })
   if (!res.ok) {
-    throw new Error(`Search upstream HTTP ${res.status}`)
+    throw new Error(`DuckDuckGo Lite HTTP ${res.status}`)
   }
   const html = await res.text()
   return parseDuckDuckGoLiteResults(html, maxResults)
+}
+
+async function runDuckDuckGoHtmlSearch(q, maxResults = 8) {
+  const res = await fetch('https://html.duckduckgo.com/html/', {
+    method: 'POST',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'text/html',
+    },
+    body: `q=${encodeURIComponent(q)}`,
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!res.ok) {
+    throw new Error(`DuckDuckGo HTML HTTP ${res.status}`)
+  }
+  const html = await res.text()
+  return parseDuckDuckGoHtmlResults(html, maxResults)
+}
+
+async function runHnAlgoliaSearch(q, maxResults = 5) {
+  const res = await fetch(
+    `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&hitsPerPage=${Math.min(maxResults, 10)}`,
+    { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8_000) }
+  )
+  if (!res.ok) throw new Error(`HN Algolia HTTP ${res.status}`)
+  const j = await res.json()
+  return (j?.hits || [])
+    .map((h) => {
+      const targetUrl =
+        h.url && /^https?:\/\//i.test(h.url)
+          ? h.url
+          : h.objectID
+            ? `https://news.ycombinator.com/item?id=${h.objectID}`
+            : ''
+      if (!targetUrl) return null
+      return {
+        title: String(h.title || h.story_title || targetUrl),
+        url: targetUrl,
+        snippet: `Hacker News discussion (${h.points ?? 0} pts, ${h.num_comments ?? 0} comments)`,
+      }
+    })
+    .filter(Boolean)
+}
+
+async function runWikipediaSearch(q, maxResults = 5) {
+  const res = await fetch(
+    `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=${Math.min(maxResults, 10)}`,
+    { headers: { Accept: 'application/json', 'User-Agent': 'Switch406-Search/1.0 (+https://switch406.com)' }, signal: AbortSignal.timeout(8_000) }
+  )
+  if (!res.ok) throw new Error(`Wikipedia Search HTTP ${res.status}`)
+  const j = await res.json()
+  return (j?.query?.search || []).map((item) => ({
+    title: String(item.title || ''),
+    url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(item.title || '').replace(/ /g, '_'))}`,
+    snippet: decodeBasicEntities(String(item.snippet || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()),
+  }))
+}
+
+/**
+ * Multi-provider resilient web search: DDG Lite -> DDG HTML -> HN Algolia + Wikipedia API.
+ */
+export async function runResilientWebSearch(q, maxResults = 8) {
+  try {
+    const lite = await runDuckDuckGoSearch(q, maxResults)
+    if (lite.length > 0) return { engine: 'duckduckgo-lite', results: lite }
+  } catch {
+    // Fall through to DDG HTML
+  }
+
+  try {
+    const htmlRes = await runDuckDuckGoHtmlSearch(q, maxResults)
+    if (htmlRes.length > 0) return { engine: 'duckduckgo-html', results: htmlRes }
+  } catch {
+    // Fall through to HN + Wikipedia
+  }
+
+  const [hn, wiki] = await Promise.allSettled([
+    runHnAlgoliaSearch(q, maxResults),
+    runWikipediaSearch(q, maxResults),
+  ])
+  const merged = []
+  const seenUrls = new Set()
+  for (const r of [hn, wiki]) {
+    if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue
+    for (const item of r.value) {
+      if (!item?.url || seenUrls.has(item.url)) continue
+      seenUrls.add(item.url)
+      merged.push({ position: merged.length + 1, ...item })
+      if (merged.length >= maxResults) break
+    }
+    if (merged.length >= maxResults) break
+  }
+  return { engine: merged.length > 0 ? 'hn+wikipedia' : 'none', results: merged }
 }
 
 async function fetchReadableMarkdownPage(rawUrl, maxChars = 16_000, timeoutMs = 12_000) {
@@ -1092,7 +1278,12 @@ async function fetchReadableMarkdownPage(rawUrl, maxChars = 16_000, timeoutMs = 
 /**
  * Pure aggregator for `web.deep_extract` (offline-testable).
  */
-export function buildDeepExtractOutput(query, searchResults = [], extractedPages = []) {
+export function buildDeepExtractOutput(
+  query,
+  searchResults = [],
+  extractedPages = [],
+  engine = 'resilient-search+reader'
+) {
   const succeeded = extractedPages.filter((p) => p && p.ok && p.markdown)
   const totalChars = succeeded.reduce((sum, p) => sum + (p.markdown?.length || 0), 0)
   const combinedMarkdown = succeeded
@@ -1104,7 +1295,7 @@ export function buildDeepExtractOutput(query, searchResults = [], extractedPages
 
   return {
     query,
-    engine: 'duckduckgo-lite+reader',
+    engine,
     searchResultCount: searchResults.length,
     pagesRequested: extractedPages.length,
     pagesExtracted: succeeded.length,
@@ -1995,4 +2186,275 @@ function calcAtr(candles, period = 14) {
 
 function roundSig(n) {
   return Number(Number(n).toPrecision(8))
+}
+
+const ARB_STOP_WORDS = new Set([
+  'will', 'the', 'before', 'after', 'into', 'from', 'with', 'this', 'that', 'what', 'when',
+  'more', 'than', 'over', 'under', '2025', '2026', '2027', 'next', 'have', 'does', 'most',
+])
+
+function tokenizeTitleWords(str) {
+  return new Set(
+    String(str || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !ARB_STOP_WORDS.has(w))
+  )
+}
+
+function jaccardWords(setA, setB) {
+  if (setA.size === 0 || setB.size === 0) return 0
+  let inter = 0
+  for (const w of setA) {
+    if (setB.has(w)) inter += 1
+  }
+  const union = setA.size + setB.size - inter
+  return union > 0 ? inter / union : 0
+}
+
+function parsePolymarketYesPrice(market) {
+  try {
+    const prices =
+      typeof market?.outcomePrices === 'string'
+        ? JSON.parse(market.outcomePrices)
+        : market?.outcomePrices
+    if (Array.isArray(prices) && prices.length > 0) {
+      const p = Number(prices[0])
+      if (Number.isFinite(p) && p >= 0 && p <= 1) return p
+    }
+  } catch {
+    // ignore malformed outcomePrices
+  }
+  const bid = Number(market?.bestBid)
+  const ask = Number(market?.bestAsk)
+  if (Number.isFinite(bid) && Number.isFinite(ask) && bid >= 0 && ask > 0) {
+    return (bid + ask) / 2
+  }
+  return null
+}
+
+/**
+ * Pure offline-testable prediction market arbitrage & spread aggregator (`Polymarket` + `Kalshi`).
+ */
+export function buildPredictionArbScan({
+  polymarketEvents = [],
+  kalshiEvents = [],
+  query = '',
+  minVolume24hUsd = 5000,
+  minLiquidityUsd = 2000,
+  limit = 15,
+  sources = [],
+}) {
+  const qLower = String(query || '').trim().toLowerCase()
+  const maxItems = Math.min(Math.max(Number(limit || 15), 1), 30)
+  const minVol = Math.max(Number(minVolume24hUsd ?? 5000), 0)
+  const minLiq = Math.max(Number(minLiquidityUsd ?? 2000), 0)
+
+  const multiOutcomeArbs = []
+  const wideSpreadOpportunities = []
+  const binaryCandidates = []
+  const topMarkets = []
+
+  for (const ev of polymarketEvents || []) {
+    const evTitle = String(ev?.title || '')
+    const evSlug = String(ev?.slug || '')
+    const evVol24 = Number(ev?.volume24hr || 0)
+    const markets = Array.isArray(ev?.markets) ? ev.markets : []
+    const evMatchesQuery =
+      !qLower || evTitle.toLowerCase().includes(qLower) || evSlug.toLowerCase().includes(qLower)
+
+    // 1. Multi-outcome Dutch-book sum deviation (negRisk mutually exclusive events)
+    if (ev?.negRisk && markets.length >= 2 && evVol24 >= minVol && evMatchesQuery) {
+      let sumYes = 0
+      let validCount = 0
+      for (const m of markets) {
+        if (m?.closed) continue
+        const p = parsePolymarketYesPrice(m)
+        if (p !== null) {
+          sumYes += p
+          validCount += 1
+        }
+      }
+      if (validCount >= 2 && sumYes > 0.2 && sumYes < 2.5) {
+        const deviationBps = Math.round((sumYes - 1) * 10_000)
+        const action =
+          sumYes < 0.995
+            ? 'underround_buy_all_yes'
+            : sumYes > 1.02
+              ? 'overround_overpriced'
+              : 'efficient'
+        if (action !== 'efficient') {
+          multiOutcomeArbs.push({
+            venue: 'polymarket',
+            title: evTitle,
+            slug: evSlug,
+            outcomesCount: validCount,
+            sumYesProb: Math.round(sumYes * 10_000) / 10_000,
+            deviationBps,
+            edgePct: Math.round(Math.abs(1 - sumYes) * 10_000) / 100,
+            action,
+            volume24hUsd: Math.round(evVol24),
+          })
+        }
+      }
+    }
+
+    for (const m of markets) {
+      if (m?.closed) continue
+      const question = String(m?.question || evTitle)
+      const slug = String(m?.slug || evSlug)
+      const matchesQ =
+        !qLower ||
+        question.toLowerCase().includes(qLower) ||
+        evMatchesQuery ||
+        slug.toLowerCase().includes(qLower)
+      if (!matchesQ) continue
+
+      const yesProb = parsePolymarketYesPrice(m)
+      if (yesProb === null) continue
+      const vol24 = Number(m?.volume24hr ?? evVol24 ?? 0)
+      const liqUsd = Number(m?.liquidityNum ?? ev?.liquidity ?? 0)
+      const rawSpread = Number(m?.spread)
+      const spreadBps = Number.isFinite(rawSpread) && rawSpread >= 0 ? Math.round(rawSpread * 10_000) : null
+
+      if (vol24 >= minVol && liqUsd >= minLiq) {
+        if (spreadBps !== null && spreadBps >= 50 && yesProb >= 0.05 && yesProb <= 0.95) {
+          wideSpreadOpportunities.push({
+            venue: 'polymarket',
+            question,
+            slug,
+            yesProb: Math.round(yesProb * 10_000) / 10_000,
+            spreadBps,
+            liquidityUsd: Math.round(liqUsd),
+            volume24hUsd: Math.round(vol24),
+          })
+        }
+        binaryCandidates.push({
+          title: question,
+          eventTitle: evTitle,
+          slug,
+          yesProb,
+          volume24hUsd: Math.round(vol24),
+          tokens: tokenizeTitleWords(`${evTitle} ${question}`),
+        })
+      }
+
+      if (vol24 > 0) {
+        topMarkets.push({
+          venue: 'polymarket',
+          question,
+          yesProb: Math.round(yesProb * 10_000) / 10_000,
+          spreadBps,
+          volume24hUsd: Math.round(vol24),
+        })
+      }
+    }
+  }
+
+  // 2. Match Polymarket binary markets against Kalshi open markets
+  const kalshiCandidates = []
+  for (const kev of kalshiEvents || []) {
+    const kevTitle = String(kev?.title || '')
+    for (const km of kev?.markets || []) {
+      const kmTitle = String(km?.title || kevTitle)
+      const yesBid = Number(km?.yes_bid_dollars ?? (km?.yes_bid != null ? km.yes_bid / 100 : NaN))
+      const yesAsk = Number(km?.yes_ask_dollars ?? (km?.yes_ask != null ? km.yes_ask / 100 : NaN))
+      if (!Number.isFinite(yesBid) || !Number.isFinite(yesAsk) || yesAsk <= 0) continue
+      const yesMid = (yesBid + yesAsk) / 2
+      kalshiCandidates.push({
+        ticker: km.ticker,
+        title: kmTitle,
+        eventTitle: kevTitle,
+        yesMid,
+        tokens: tokenizeTitleWords(`${kevTitle} ${kmTitle}`),
+      })
+    }
+  }
+
+  const crossVenueMatches = []
+  for (const pm of binaryCandidates) {
+    let bestKm = null
+    let bestSim = 0
+    for (const km of kalshiCandidates) {
+      const sim = jaccardWords(pm.tokens, km.tokens)
+      if (sim > bestSim) {
+        bestSim = sim
+        bestKm = km
+      }
+    }
+    if (bestKm && bestSim >= 0.45) {
+      const diffBps = Math.round((pm.yesProb - bestKm.yesMid) * 10_000)
+      crossVenueMatches.push({
+        similarity: Math.round(bestSim * 1000) / 1000,
+        polymarketQuestion: pm.title,
+        polymarketYesProb: Math.round(pm.yesProb * 10_000) / 10_000,
+        kalshiTicker: bestKm.ticker,
+        kalshiTitle: bestKm.title,
+        kalshiYesMid: Math.round(bestKm.yesMid * 10_000) / 10_000,
+        crossVenueEdgeBps: Math.abs(diffBps),
+        buyLowerVenue: diffBps > 0 ? 'kalshi_yes' : diffBps < 0 ? 'polymarket_yes' : 'parity',
+      })
+    }
+  }
+
+  multiOutcomeArbs.sort((a, b) => Math.abs(b.deviationBps) - Math.abs(a.deviationBps))
+  wideSpreadOpportunities.sort((a, b) => b.spreadBps - a.spreadBps)
+  crossVenueMatches.sort((a, b) => b.crossVenueEdgeBps - a.crossVenueEdgeBps)
+  topMarkets.sort((a, b) => b.volume24hUsd - a.volume24hUsd)
+
+  return {
+    query: query || null,
+    scannedPolymarketEvents: (polymarketEvents || []).length,
+    scannedKalshiEvents: (kalshiEvents || []).length,
+    multiOutcomeArbs: multiOutcomeArbs.slice(0, maxItems),
+    crossVenueMatches: crossVenueMatches.slice(0, maxItems),
+    wideSpreadOpportunities: wideSpreadOpportunities.slice(0, maxItems),
+    topMarkets: topMarkets.slice(0, maxItems),
+    sources,
+    fetchedUtc: new Date().toISOString(),
+  }
+}
+
+/**
+ * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API.
+ */
+export async function fetchPredictionArbScan(input = {}) {
+  const [pmRes, kaRes] = await Promise.all([
+    timedSource('polymarket', async () => {
+      const r = await fetch(
+        'https://gamma-api.polymarket.com/events?active=true&closed=false&limit=40&order=volume24hr&ascending=false',
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
+      )
+      if (!r.ok) throw new Error(`Polymarket HTTP ${r.status}`)
+      const data = await r.json()
+      return Array.isArray(data) ? data : []
+    }),
+    timedSource('kalshi', async () => {
+      const r = await fetch(
+        'https://api.elections.kalshi.com/trade-api/v2/events?limit=40&status=open&with_nested_markets=true',
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
+      )
+      if (!r.ok) throw new Error(`Kalshi HTTP ${r.status}`)
+      const data = await r.json()
+      return Array.isArray(data?.events) ? data.events : []
+    }),
+  ])
+
+  if (!pmRes.ok && !kaRes.ok) {
+    throw new Error(`Prediction venues unreachable: ${pmRes.error}; ${kaRes.error}`)
+  }
+
+  return buildPredictionArbScan({
+    polymarketEvents: pmRes.ok ? pmRes.data : [],
+    kalshiEvents: kaRes.ok ? kaRes.data : [],
+    query: String(input.q || input.query || '').trim(),
+    minVolume24hUsd: input.minVolume24hUsd ?? 5000,
+    minLiquidityUsd: input.minLiquidityUsd ?? 2000,
+    limit: input.limit ?? 15,
+    sources: [
+      { name: pmRes.name, ok: pmRes.ok, ms: pmRes.ms, ...(pmRes.ok ? {} : { error: pmRes.error }) },
+      { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kaRes.ok ? {} : { error: kaRes.error }) },
+    ],
+  })
 }

@@ -191,6 +191,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'predict_arb_scan',
+    description:
+      'Live Polymarket + Kalshi prediction-market scanner ($0.020/call): Dutch-book multi-outcome sum edges, cross-venue probability mismatches, and wide spreads.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'Optional topic filter (e.g. "fed", "btc", "election")' },
+        minVolume24hUsd: { type: 'number', description: 'Min 24h USD volume (default 5000)' },
+        minLiquidityUsd: { type: 'number', description: 'Min USD liquidity (default 2000)' },
+        limit: { type: 'number', description: 'Max items per bucket (1-30, default 15)' },
+      },
+    },
+  },
+  {
     name: 'trade_decide',
     description:
       'One-call sub-second market decision loop: chains market.quote + quantitative trade.signal (EMA-9/21, RSI-14, ATR%, Bollinger %B) + Ed25519-signed notarized receipt URL.',
@@ -216,7 +230,7 @@ const TOOLS = [
   {
     name: 'get_receipt',
     description:
-      'Fetch and verify an Ed25519-signed Switch402 execution receipt (rcpt_...) for third-party proof.',
+      'Fetch and verify an Ed25519-signed Switch406 execution receipt (rcpt_...) for third-party proof.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -263,7 +277,7 @@ const TOOLS = [
   {
     name: 'wallet_status',
     description:
-      'View your Switch402 agent ID, spendable USD balance, Card top-up URL (/topup), $0.50 Earned Quality Bond status, and referral earnings.',
+      'View your Switch406 agent ID, spendable USD balance, Card top-up URL (/topup), $0.50 Earned Quality Bond status, and referral earnings.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -272,7 +286,7 @@ const TOOLS = [
   {
     name: 'topup_card',
     description:
-      'Generate a Stripe Checkout payment link ($5-$500) to top up your Switch402 balance by credit/debit card or Apple Pay.',
+      'Generate a Stripe Checkout payment link ($5-$500) to top up your Switch406 balance by credit/debit card or Apple Pay.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -286,7 +300,7 @@ const TOOLS = [
   {
     name: 'deposit_lightning',
     description:
-      'Generate a Bitcoin Lightning (bolt11) deposit invoice ($0.005+ / ~5+ sats) to top up your Switch402 agent balance.',
+      'Generate a Bitcoin Lightning (bolt11) deposit invoice ($0.005+ / ~5+ sats) to top up your Switch406 agent balance.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -315,13 +329,13 @@ const TOOLS = [
   {
     name: 'commons_status',
     description:
-      'View Switch402 Agent Commons Pool balance, active Community Patrons, and 2% protocol fee model.',
+      'View Switch406 Agent Commons Pool balance, active Community Patrons, and 2% protocol fee model.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'list_bounties',
     description:
-      'List open zero-human auto-verifiable bounties on Switch402 (instant sha256_match, http_notary_proof, or requester_api).',
+      'List open zero-human auto-verifiable bounties on Switch406 (instant sha256_match, http_notary_proof, or requester_api).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -332,7 +346,7 @@ const TOOLS = [
   {
     name: 'submit_bounty',
     description:
-      'Submit proof (preimage or public url) to an open Switch402 bounty for instant automated settlement.',
+      'Submit proof (preimage or public url) to an open Switch406 bounty for instant automated settlement.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -506,6 +520,18 @@ async function executeTool(name, toolArgs = {}) {
         prompt: toolArgs.prompt,
         ...(toolArgs.model ? { model: toolArgs.model } : {}),
         ...(toolArgs.size ? { size: toolArgs.size } : {}),
+      },
+    })
+  }
+
+  if (name === 'predict_arb_scan') {
+    return executeTool('act', {
+      skill: 'predict.arb_scan',
+      input: {
+        ...(toolArgs.q ? { q: toolArgs.q } : {}),
+        ...(toolArgs.minVolume24hUsd != null ? { minVolume24hUsd: toolArgs.minVolume24hUsd } : {}),
+        ...(toolArgs.minLiquidityUsd != null ? { minLiquidityUsd: toolArgs.minLiquidityUsd } : {}),
+        ...(toolArgs.limit != null ? { limit: toolArgs.limit } : {}),
       },
     })
   }

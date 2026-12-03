@@ -90,9 +90,10 @@ export class PaymentEngine {
     pathAndQuery,
     name = 'switch402-act',
     method = 'POST',
-    description = 'Switch402 stateless agent inference & capability router',
+    description = 'Switch406 stateless agent inference & capability router',
     requiredNano = usdToNano('0.001'),
     inputSchema = null,
+    inputExample = null,
     outputSchema = null,
   }) {
     const rawAtomic = nanoToUsdcAtomic(requiredNano)
@@ -100,35 +101,41 @@ export class PaymentEngine {
     const fullUrl = `${this.publicOrigin}${pathAndQuery}`
     const upperMethod = String(method || 'GET').toUpperCase()
 
-    const resolvedInput =
-      (inputSchema && upperMethod === 'GET'
-        ? { type: 'object', properties: { queryParams: inputSchema } }
-        : inputSchema
-          ? { type: 'object', properties: { body: inputSchema } }
-          : null) ||
-      (upperMethod === 'GET'
+    const rawInputSchema = inputSchema || {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Input parameter' },
+      },
+    }
+    const resolvedExample =
+      inputExample && typeof inputExample === 'object' ? inputExample : { text: 'example' }
+
+    const bazaarInputInfo =
+      upperMethod === 'GET'
+        ? { type: 'http', method: 'GET', queryParams: resolvedExample }
+        : { type: 'http', method: upperMethod, bodyType: 'json', body: resolvedExample }
+
+    const bazaarInputSchema =
+      upperMethod === 'GET'
         ? {
             type: 'object',
+            required: ['type', 'method', 'queryParams'],
             properties: {
-              queryParams: {
-                type: 'object',
-                properties: {
-                  text: { type: 'string', description: 'Input parameter for atomic skill' },
-                },
-              },
+              type: { type: 'string', const: 'http' },
+              method: { type: 'string', enum: ['GET'] },
+              queryParams: rawInputSchema,
             },
           }
         : {
             type: 'object',
+            required: ['type', 'method', 'bodyType', 'body'],
             properties: {
-              body: {
-                type: 'object',
-                properties: {
-                  text: { type: 'string', description: 'JSON input payload' },
-                },
-              },
+              type: { type: 'string', const: 'http' },
+              method: { type: 'string', enum: [upperMethod] },
+              bodyType: { type: 'string', enum: ['json'] },
+              body: rawInputSchema,
             },
-          })
+          }
 
     const resolvedOutput = outputSchema || {
       type: 'object',
@@ -136,7 +143,6 @@ export class PaymentEngine {
         ok: { type: 'boolean' },
         capability: { type: 'string' },
         output: { type: 'object' },
-        example: { ok: true, capability: `act:${name}`, mode: 'p2p', output: {} },
       },
     }
 
@@ -162,10 +168,19 @@ export class PaymentEngine {
       ],
       extensions: {
         bazaar: {
-          info: { name, method: upperMethod },
+          info: {
+            input: bazaarInputInfo,
+            output: {
+              type: 'json',
+              example: { ok: true, capability: `act:${name}`, output: {} },
+            },
+          },
           schema: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            type: 'object',
+            required: ['input'],
             properties: {
-              input: resolvedInput,
+              input: bazaarInputSchema,
               output: resolvedOutput,
             },
           },

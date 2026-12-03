@@ -2,7 +2,12 @@ import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { acceptWebSocketUpgrade, nanoToUsd, usdToNano } from '../protocol/index.mjs'
 import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
-import { HouseUpstream, assertSafePublicUrl } from './upstream.mjs'
+import {
+  HouseUpstream,
+  assertSafePublicUrl,
+  fetchAlphaScanReport,
+  fetchPredictionArbScan,
+} from './upstream.mjs'
 import { SellerRouter, buildPublicAttestationSummary } from './router.mjs'
 import { PaymentEngine } from './payments.mjs'
 import { HeartbeatBuyer } from './heartbeat.mjs'
@@ -14,7 +19,9 @@ import {
   renderCreatorStorefrontHtml,
   renderDashboardHtml,
   renderReceiptHtml,
+  renderScanHtml,
   renderTopupHtml,
+  renderX402TesterHtml,
 } from './docs.mjs'
 
 /**
@@ -43,6 +50,7 @@ export function createSwitchServer(opts = {}) {
     upstreamKey: opts.upstreamKey ?? process.env.HOUSE_UPSTREAM_KEY ?? '',
     houseMarginBps: ledger.houseMarginBps,
     modelPricePerMillionUsd: opts.modelPricePerMillionUsd,
+    searchFn: opts.searchFn,
   })
 
   const router = new SellerRouter({
@@ -105,6 +113,13 @@ export function createSwitchServer(opts = {}) {
   const maxStripeCheckoutsPerIpPerHour = Number(
     opts.maxStripeCheckoutsPerIpPerHour ?? process.env.MAX_STRIPE_PER_IP_HOUR ?? 100
   )
+  /** @type {Map<string, number[]>} clientIp -> public funnel requests in last hour */
+  const publicFunnelLimits = new Map()
+  /** @type {Map<string, { expiresAt: number, data: object }>} cached free preview responses */
+  const previewCache = new Map()
+  const allowLoopbackInspectorForTest = Boolean(
+    opts.allowLoopbackInspectorForTest ?? opts.allowLoopbackNotaryForTest
+  )
 
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res, {
@@ -120,6 +135,9 @@ export function createSwitchServer(opts = {}) {
       maxSandboxCallsPerIpPerDay,
       stripeRateLimits,
       maxStripeCheckoutsPerIpPerHour,
+      publicFunnelLimits,
+      previewCache,
+      allowLoopbackInspectorForTest,
       publicOrigin,
     }).catch((err) => {
       if (!res.headersSent) {
@@ -221,12 +239,14 @@ async function handleHttpRequest(req, res, ctx) {
       return
     }
     sendJson(res, 200, {
-      service: 'Switch402',
+      service: 'Switch406',
       status: 'live',
       docs: `${origin}/llms.txt`,
       openapi: `${origin}/openapi.json`,
       mcpHttp: `${origin}/mcp`,
       topup: `${origin}/topup`,
+      scan: `${origin}/scan`,
+      x402Tester: `${origin}/x402-tester`,
       creators: `${origin}/v1/creators`,
       commons: `${origin}/v1/commons`,
       bounties: `${origin}/v1/bounties`,
@@ -237,6 +257,152 @@ async function handleHttpRequest(req, res, ctx) {
       onlineWorkers: market.onlineWorkers,
       onlineCreators: market.creators.length,
     })
+    return
+  }
+
+  // 1B. Viral Public Web Funnels: Free Cached Token/Arb Scanner (`/scan`) & x402 Debugger (`/x402-tester`)
+  if (method === 'GET' && pathname === '/scan') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderScanHtml(origin))
+    return
+  }
+
+  if (method === 'GET' && pathname === '/x402-tester') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderX402TesterHtml(origin))
+    return
+  }
+
+  if (method === 'GET' && pathname === '/v1/public/preview') {
+    const mode = String(url.searchParams.get('mode') || 'token').toLowerCase()
+    const rawAddr = String(url.searchParams.get('address') || '').trim()
+    const rawChain = String(url.searchParams.get('chain') || '').trim().toLowerCase()
+    const q = String(url.searchParams.get('q') || '').trim()
+    const cacheKey = `${mode}:${rawChain}:${rawAddr.toLowerCase()}:${q.toLowerCase()}`
+    const cached = ctx.previewCache?.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      sendJson(res, 200, { ...cached.data, cached: true })
+      return
+    }
+    if (!consumeIpRateWindow(ctx.publicFunnelLimits, `preview:${clientIp}`, 30)) {
+      sendJson(res, 429, { error: 'Preview rate limit reached (30/hr/IP). Use paid API via /topup or x402 for unlimited throughput.' })
+      return
+    }
+    try {
+      let data
+      if (mode === 'predict') {
+        const scan = await fetchPredictionArbScan({ q, limit: 3 })
+        data = {
+          mode: 'predict_preview',
+          scannedPolymarketEvents: scan.scannedPolymarketEvents,
+          scannedKalshiEvents: scan.scannedKalshiEvents,
+          multiOutcomeArbs: (scan.multiOutcomeArbs || []).slice(0, 3),
+          crossVenueMatches: (scan.crossVenueMatches || []).slice(0, 3),
+          topMarkets: (scan.topMarkets || []).slice(0, 3),
+          upgradeHint: `POST ${origin}/v1/act/predict.arb_scan ($0.020/call) for full 30-item scan + wide-spread market-maker opportunities`,
+        }
+      } else {
+        const targetAddr = rawAddr || '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+        const rep = await fetchAlphaScanReport(targetAddr, rawChain)
+        data = {
+          mode: 'token_preview',
+          chain: rep.chain,
+          address: rep.address,
+          symbol: rep.token?.symbol || null,
+          name: rep.token?.name || null,
+          alphaVerdict: rep.alphaVerdict,
+          safetyScore: rep.safetyScore,
+          riskLevel: rep.riskLevel,
+          priceUsd: rep.market?.priceUsd || null,
+          liquidityUsd: rep.market?.liquidityUsd || null,
+          upgradeHint: `POST ${origin}/v1/act/chain.alpha_scan ($0.025/call) for full buy/sell tax, deployer risk, holder concentration & momentum scores`,
+        }
+      }
+      if (ctx.previewCache) {
+        if (ctx.previewCache.size >= 100) {
+          const oldestKey = ctx.previewCache.keys().next().value
+          if (oldestKey) ctx.previewCache.delete(oldestKey)
+        }
+        ctx.previewCache.set(cacheKey, { expiresAt: Date.now() + 180_000, data })
+      }
+      sendJson(res, 200, { ...data, cached: false })
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+    }
+    return
+  }
+
+  if (method === 'POST' && pathname === '/v1/public/inspect-x402') {
+    if (!consumeIpRateWindow(ctx.publicFunnelLimits, `inspect:${clientIp}`, 30)) {
+      sendJson(res, 429, { error: 'Inspector rate limit reached (30/hr/IP).' })
+      return
+    }
+    const body = await readJsonBody(req)
+    const targetUrl = String(body.url || '').trim()
+    const targetMethod = String(body.method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST'
+    if (!targetUrl) {
+      sendJson(res, 400, { error: 'Missing target "url" to inspect' })
+      return
+    }
+    try {
+      const parsed = new URL(targetUrl)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only http:// and https:// URLs are permitted')
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      const isLoopbackHost = host === '127.0.0.1' || host === '::1'
+      if (!(ctx.allowLoopbackInspectorForTest && isLoopbackHost)) {
+        await assertSafePublicUrl(targetUrl)
+      }
+      const probeRes = await fetch(parsed.href, {
+        method: targetMethod,
+        headers: targetMethod === 'POST' ? { 'Content-Type': 'application/json' } : {},
+        body: targetMethod === 'POST' ? JSON.stringify(body.payload && typeof body.payload === 'object' ? body.payload : {}) : undefined,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8_000),
+      })
+      const payReqB64 = probeRes.headers.get('payment-required') || probeRes.headers.get('x-payment-required') || ''
+      let decoded = null
+      let parseError = null
+      if (payReqB64) {
+        try {
+          decoded = JSON.parse(Buffer.from(payReqB64, 'base64').toString('utf8'))
+        } catch (err) {
+          parseError = `Failed to base64-decode PAYMENT-REQUIRED: ${err.message}`
+        }
+      }
+      const rawBody = await probeRes.text().catch(() => '')
+      let bodyJson = null
+      try {
+        bodyJson = JSON.parse(rawBody)
+      } catch {
+        // non-JSON body
+      }
+      const bazaar = decoded?.extensions?.bazaar || null
+      const checks = {
+        returned402: probeRes.status === 402,
+        hasPaymentRequiredHeader: Boolean(payReqB64),
+        isX402V2: decoded?.x402Version === 2,
+        hasAccepts: Array.isArray(decoded?.accepts) && decoded.accepts.length > 0,
+        hasBazaarExtension: Boolean(bazaar),
+        hasBazaarInputExample: Boolean(bazaar?.info?.input?.type === 'http'),
+        hasBazaarJsonSchema2020: Boolean(bazaar?.schema?.$schema && Array.isArray(bazaar?.schema?.required)),
+      }
+      sendJson(res, 200, {
+        ok: true,
+        targetUrl: parsed.href,
+        method: targetMethod,
+        httpStatus: probeRes.status,
+        checks,
+        acceptsPrimary: decoded?.accepts?.[0] || null,
+        decodedPaymentRequired: decoded,
+        parseError,
+        bodyPreview: bodyJson || rawBody.slice(0, 600),
+        monetizeHint: `Want Switch406 to host your x402 + Stripe Card + MCP paywall automatically (keep 90%)? Run: npx switch402 publish --handle you --skill api --price 0.02 --proxy ${parsed.href}`,
+      })
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+    }
     return
   }
 
@@ -369,7 +535,7 @@ async function handleHttpRequest(req, res, ctx) {
 
   if (method === 'GET' && pathname === '/favicon.ico') {
     const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#080c14"/><text x="32" y="42" font-size="28" text-anchor="middle" fill="#4ade80" font-family="monospace" font-weight="bold">402</text></svg>'
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#080c14"/><text x="32" y="42" font-size="28" text-anchor="middle" fill="#4ade80" font-family="monospace" font-weight="bold">406</text></svg>'
     res.writeHead(200, { 'Content-Type': 'image/svg+xml' })
     res.end(svg)
     return
@@ -690,7 +856,20 @@ async function handleHttpRequest(req, res, ctx) {
       pathAndQuery: pathname + url.search,
       name: 'chat_switch402/instant-test',
       method: 'POST',
+      description: 'OpenAI-compatible keyless chat completions across Claude, GPT-4o, Gemini, DeepSeek & Qwen',
       requiredNano: challengeNano,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          model: { type: 'string' },
+          messages: { type: 'array', items: { type: 'object' } },
+        },
+        required: ['model', 'messages'],
+      },
+      inputExample: {
+        model: 'openai/gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Hello' }],
+      },
     })
     sendJson(res, 402, { ...challenge.body, topupUrl: `${origin}/topup` }, challenge.headers)
     return
@@ -780,7 +959,20 @@ async function handleHttpRequest(req, res, ctx) {
       pathAndQuery: pathname + url.search,
       capabilityName: `chat_${model}`,
       method: 'POST',
+      description: 'OpenAI-compatible keyless chat completions across Claude, GPT-4o, Gemini, DeepSeek & Qwen',
       reserveNano,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          model: { type: 'string' },
+          messages: { type: 'array', items: { type: 'object' } },
+        },
+        required: ['model', 'messages'],
+      },
+      inputExample: {
+        model: 'openai/gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Hello' }],
+      },
     })
     if (!authResult) return
 
@@ -862,6 +1054,7 @@ async function handleHttpRequest(req, res, ctx) {
       description: 'Generate AI image via OpenRouter / P2P GPU workers',
       requiredNano: challengeNano,
       inputSchema: house.skillMeta['image.generate']?.inputSchema || null,
+      inputExample: house.skillMeta['image.generate']?.example || null,
     })
     sendJson(res, 402, { ...challenge.body, topupUrl: `${origin}/topup` }, challenge.headers)
     return
@@ -887,8 +1080,10 @@ async function handleHttpRequest(req, res, ctx) {
       pathAndQuery: pathname + url.search,
       capabilityName: 'images_generations',
       method: 'POST',
+      description: 'Generate AI image via OpenRouter / P2P GPU workers',
       reserveNano,
       inputSchema: house.skillMeta['image.generate']?.inputSchema || null,
+      inputExample: house.skillMeta['image.generate']?.example || null,
     })
     if (!authResult) return
     const abortCtrl = createResponseAbortController(res)
@@ -1030,8 +1225,10 @@ async function handleHttpRequest(req, res, ctx) {
       pathAndQuery: pathname + url.search,
       capabilityName: skill,
       method,
+      description: house.skillMeta?.[skill]?.description || `Atomic capability ${skill}`,
       reserveNano,
       inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
+      inputExample: house.skillMeta?.[skill]?.example || null,
     })
     if (!authResult) return
 
@@ -1156,6 +1353,7 @@ async function handleHttpRequest(req, res, ctx) {
         pathAndQuery: pathname + url.search,
         capabilityName: `creator_${cleanHandle}_${skill}`,
         method,
+        description: skillMeta?.description || `Creator endpoint @${cleanHandle}/${skill}`,
         reserveNano,
         inputSchema: skillMeta?.inputSchema || null,
       })
@@ -1589,6 +1787,23 @@ function recordIpSandboxUse(clientIp, ctx) {
   }
 }
 
+function consumeIpRateWindow(storeMap, key, maxPerHour) {
+  if (!storeMap) return true
+  const now = Date.now()
+  const cutoff = now - 3_600_000
+  const recent = (storeMap.get(key) || []).filter((ts) => ts >= cutoff)
+  if (recent.length >= maxPerHour) return false
+  recent.push(now)
+  storeMap.set(key, recent)
+  if (storeMap.size > 5000) {
+    for (const [k, arr] of storeMap.entries()) {
+      const kept = arr.filter((ts) => ts >= cutoff)
+      if (kept.length === 0) storeMap.delete(k)
+    }
+  }
+  return true
+}
+
 /**
  * Resolve Buyer from `Authorization: Bearer` OR keyless `PAYMENT-SIGNATURE` (`x402`).
  */
@@ -1600,8 +1815,10 @@ async function resolveBuyerAndReserve({
   pathAndQuery,
   capabilityName,
   method,
+  description = null,
   reserveNano,
   inputSchema = null,
+  inputExample = null,
 }) {
   const origin = payments.publicOrigin
   // Chat x402 challenges enforce a $0.001 (1000 USDC atomic) floor so facilitators settle cleanly
@@ -1614,8 +1831,10 @@ async function resolveBuyerAndReserve({
     pathAndQuery,
     name: capabilityName,
     method,
+    ...(description ? { description } : {}),
     requiredNano: challengeNano,
     inputSchema,
+    inputExample,
   })
 
   const agent = authenticateBearer(req, ledger)
@@ -1766,7 +1985,7 @@ async function handleRemoteMcp(req, res, ctx) {
     {
       name: 'register_agent',
       description:
-        'Register a new Switch402 agent key instantly (0 KYC; includes 2 free demo calls per IP on switch402/instant-test & local utilities).',
+        'Register a new Switch406 agent key instantly (0 KYC; includes free demo calls on switch402/instant-test & local utilities).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1779,7 +1998,7 @@ async function handleRemoteMcp(req, res, ctx) {
     {
       name: 'find_capability',
       description:
-        'Discover live P2P, Creator (/s/@handle), and House LLM/API capabilities on Switch402 with prices and latency.',
+        'Discover live P2P, Creator (/s/@handle), and House LLM/API capabilities on Switch406 with prices and latency.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1866,6 +2085,21 @@ async function handleRemoteMcp(req, res, ctx) {
           apiKey: { type: 'string', description: 'Optional ag_live_... key' },
         },
         required: ['prompt'],
+      },
+    },
+    {
+      name: 'predict_arb_scan',
+      description:
+        'Live Polymarket + Kalshi prediction-market scanner ($0.020/call): Dutch-book multi-outcome sum edges, cross-venue probability mismatches, and wide spreads.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          q: { type: 'string', description: 'Optional topic filter (e.g. "fed", "btc", "election")' },
+          minVolume24hUsd: { type: 'number', description: 'Min 24h USD volume (default 5000)' },
+          minLiquidityUsd: { type: 'number', description: 'Min USD liquidity (default 2000)' },
+          limit: { type: 'number', description: 'Max items per bucket (1-30, default 15)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
       },
     },
     {
@@ -2533,6 +2767,20 @@ async function handleRemoteMcp(req, res, ctx) {
             prompt: toolArgs.prompt,
             ...(toolArgs.model ? { model: toolArgs.model } : {}),
             ...(toolArgs.size ? { size: toolArgs.size } : {}),
+          })
+        )
+      }
+
+      if (toolName === 'predict_arb_scan') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'predict.arb_scan', {
+            ...(toolArgs.q ? { q: toolArgs.q } : {}),
+            ...(toolArgs.minVolume24hUsd != null ? { minVolume24hUsd: toolArgs.minVolume24hUsd } : {}),
+            ...(toolArgs.minLiquidityUsd != null ? { minLiquidityUsd: toolArgs.minLiquidityUsd } : {}),
+            ...(toolArgs.limit != null ? { limit: toolArgs.limit } : {}),
           })
         )
       }
