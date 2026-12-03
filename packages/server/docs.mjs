@@ -29,6 +29,15 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
 ## Base Origin
 ${origin}
 
+## Machine-Readable Indexes
+- OpenAPI 3.1 spec: ${origin}/openapi.json
+- Skill playbook: ${origin}/skill.md
+- Full endpoint text dump: ${origin}/llms-full.txt
+- x402 payment discovery: ${origin}/.well-known/x402 and ${origin}/.well-known/x402.json
+- A2A agent card: ${origin}/.well-known/agent.json (also /.well-known/agent-card.json)
+- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp — manifest at ${origin}/.well-known/mcp.json — official MCP registry: com.switch406/switch406
+- Free interactive API testers: ${origin}/scan and ${origin}/x402-tester — live ledger stats: ${origin}/health
+
 ## 0. Zero-SDK Instant URL Prefix Reader & Grounded Models
 - Drop-in URL-prefix Markdown reader (3 free reads/day/IP, then $0.008/call via x402 or Bearer key):
   GET ${origin}/r/https://polymarket.com

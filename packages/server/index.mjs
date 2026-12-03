@@ -918,13 +918,26 @@ export function switch406BotPaywall() {
     return
   }
 
-  if (method === 'GET' && (pathname === '/llms.txt' || pathname === '/skill.md')) {
-    const text = buildLlmsTxt(origin, payments.payToEvm, {
+  if (method === 'GET' && (pathname === '/llms.txt' || pathname === '/skill.md' || pathname === '/llms-full.txt')) {
+    let text = buildLlmsTxt(origin, payments.payToEvm, {
       platformFeeBps: ledger.platformFeeBps,
       earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
       defaultSandboxCalls: ledger.defaultSandboxCalls,
       commons: commons.getCommonsSnapshot(),
     })
+    if (pathname === '/llms-full.txt') {
+      const spec = buildOpenApiSpec(origin, router.getMarketSnapshot(origin))
+      const lines = ['', '', '## Full Endpoint Reference (auto-generated from /openapi.json)', '']
+      for (const [p, ops] of Object.entries(spec.paths || {})) {
+        for (const [m, op] of Object.entries(ops)) {
+          lines.push(`### ${m.toUpperCase()} ${p}`)
+          if (op.summary) lines.push(String(op.summary))
+          if (op.description) lines.push(String(op.description))
+          lines.push('')
+        }
+      }
+      text += lines.join('\n')
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     res.end(text)
     return
@@ -1014,7 +1027,7 @@ export function switch406BotPaywall() {
     return
   }
 
-  if (method === 'GET' && pathname === '/.well-known/x402') {
+  if (method === 'GET' && (pathname === '/.well-known/x402' || pathname === '/.well-known/x402.json')) {
     const snap = router.getMarketSnapshot(origin)
     const resources = snap.houseFallbackBook
       .filter((x) => x.kind === 'act')
@@ -1029,14 +1042,45 @@ export function switch406BotPaywall() {
         resources.push(`${origin}/s/@${c.handle}/${s.skill}`)
       }
     }
+    const services = resources.map((url) => ({
+      method: 'POST',
+      path: new URL(url).pathname,
+      url,
+      payment: 'x402',
+      network: 'eip155:8453',
+      asset: 'USDC',
+    }))
     sendJson(res, 200, {
       x402Version: 2,
       version: 1,
+      name: 'switch406.com',
+      title: 'Switch406 — Keyless x402 Intelligence Grid for Agents',
+      description:
+        'Pay-per-call agent intelligence and infrastructure: web search/extract, multi-chain token alpha, Polymarket arb, quorum oracle, image generation, notarized cache, x402 stream passes, wallet-scoped KV, signal-gated batch, SLA watchtower. No account — the payment is the auth.',
       openapi: `${origin}/openapi.json`,
+      llms: `${origin}/llms.txt`,
+      skill: `${origin}/skill.md`,
+      mcp: `${origin}/mcp`,
+      agentCard: `${origin}/.well-known/agent.json`,
       facilitator: payments.facilitatorUrl,
       payTo: payments.payToEvm,
       network: 'eip155:8453',
       resources,
+      services,
+    })
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/mcp.json') {
+    sendJson(res, 200, {
+      name: 'switch406',
+      version: '0.3.0',
+      description: 'Switch406 remote MCP server — keyless x402 intelligence grid for agents',
+      endpoint: `${origin}/mcp`,
+      transport: 'streamable-http',
+      authentication: 'none — per-call x402 (Base USDC) or Bearer ag_live/ag_sub key',
+      registry: 'com.switch406/switch406',
+      openapi: `${origin}/openapi.json`,
     })
     return
   }
