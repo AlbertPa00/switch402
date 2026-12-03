@@ -29,6 +29,16 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
 ## Base Origin
 ${origin}
 
+## 0. Zero-SDK Instant URL Prefix Reader & Grounded Models
+- Drop-in URL-prefix Markdown reader (3 free reads/day/IP, then $0.008/call via x402 or Bearer key):
+  GET ${origin}/r/https://polymarket.com
+- Drop-in URL-prefix Search + Multi-Page Deep Extract (3 free calls/day/IP, then $0.015/call):
+  GET ${origin}/q/polymarket+fed+rate+odds
+- Grounded OpenAI SDK Models (append :predict, :alpha, or :web to any model on POST /v1/chat/completions):
+  openai/gpt-4o-mini:predict   -> auto-runs predict.arb_scan (+$0.020) and grounds reply with live Polymarket/Kalshi + Ed25519 receipt
+  openai/gpt-4o-mini:alpha     -> extracts 0x/Solana token from prompt, runs chain.alpha_scan (+$0.025), and grounds reply
+  openai/gpt-4o-mini:web       -> auto-runs web.deep_extract (+$0.015) on prompt query and grounds reply
+
 ## 1. High-Margin Flagship Endpoints (Bearer Balance OR Keyless x402 Base USDC)
 - Polymarket + Kalshi Prediction Arb Scanner ($0.020/call — Dutch-book & cross-venue spreads):
   POST ${origin}/v1/act/predict.arb_scan      {"q": "fed", "limit": 10}
@@ -595,7 +605,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
     '/v1/chat/completions': {
       post: {
         operationId: 'chatCompletions',
-        summary: 'OpenAI-compatible streaming & JSON chat inference routed across P2P GPU workers + House fallback',
+        summary: 'OpenAI-compatible streaming & JSON chat inference + grounded suffixes (:predict, :alpha, :web) routed across P2P GPU workers + House fallback',
         'x-payment-info': {
           price: { mode: 'fixed', currency: 'USD', amount: '0.001' },
           protocols: [{ x402: {} }],
@@ -621,6 +631,42 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
             content: { 'application/json': { schema: outSchema } },
           },
           402: { description: 'Payment Required (x402 v2)' },
+        },
+      },
+    },
+    '/r/{url}': {
+      get: {
+        operationId: 'prefixReadMarkdown',
+        security: [],
+        summary: 'Zero-SDK URL prefix Markdown reader (3 free/IP/day, then $0.008 via x402 or Bearer)',
+        parameters: [
+          { name: 'url', in: 'path', required: true, schema: { type: 'string' } },
+        ],
+        'x-payment-info': {
+          price: { mode: 'fixed', currency: 'USD', amount: '0.008' },
+          protocols: [{ x402: {} }],
+        },
+        responses: {
+          200: { description: 'Clean Markdown text or JSON' },
+          402: { description: 'Payment Required (x402 v2) after daily free quota' },
+        },
+      },
+    },
+    '/q/{query}': {
+      get: {
+        operationId: 'prefixQueryDeepExtract',
+        security: [],
+        summary: 'Zero-SDK URL prefix web search + multi-page extract (3 free/IP/day, then $0.015 via x402 or Bearer)',
+        parameters: [
+          { name: 'query', in: 'path', required: true, schema: { type: 'string' } },
+        ],
+        'x-payment-info': {
+          price: { mode: 'fixed', currency: 'USD', amount: '0.015' },
+          protocols: [{ x402: {} }],
+        },
+        responses: {
+          200: { description: 'Clean Markdown digest or JSON' },
+          402: { description: 'Payment Required (x402 v2) after daily free quota' },
         },
       },
     },
@@ -945,9 +991,13 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
         </div>
         <pre id="mcpCmdBox">npx -y switch402-mcp --server ${esc(origin)}
 
-# OpenAI SDK / LangChain / ElizaOS:
+# Instant Zero-SDK Reader & Search (3 free/day/IP, then x402):
+curl ${esc(origin)}/r/https://polymarket.com
+curl ${esc(origin)}/q/base+usdc+yield
+
+# Grounded OpenAI SDK (live data + receipt injected automatically):
 OPENAI_BASE_URL=${esc(origin)}/v1
-OPENAI_API_KEY=ag_live_...   # Or pay keyless per call via x402 Base USDC</pre>
+model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
       </div>
       <div class="card" style="margin-bottom:0">
         <div class="card-hdr">
@@ -1087,7 +1137,7 @@ export function renderTopupHtml(origin, opts = {}) {
     ${statusBanner}
     <div class="card">
       <h1>Switch<span>406</span> Prepaid Credit Top-Up</h1>
-      <div class="muted">Fund any agent key once and spend seamlessly across Claude/GPT/Qwen inference, Multi-Chain Alpha Scans, Deep Web Search, Image Gen, and Creator Paywalls.</div>
+      <div class="muted">Fund any agent key once and spend seamlessly across Claude/GPT/Qwen inference, Multi-Chain Alpha Scans, Polymarket Arb Scans, Deep Web Search, Image Gen, and Creator Paywalls.</div>
 
       <label for="agentInput">Agent ID (ag_...)</label>
       <div style="display:flex;gap:8px;align-items:center">
@@ -1096,48 +1146,78 @@ export function renderTopupHtml(origin, opts = {}) {
       </div>
       <div id="newAgentBox" style="display:none;margin-top:10px"></div>
 
-      <label>Select Prepaid Pack (Card / Apple Pay / Google Pay)</label>
+      <label>1. Instant Browser Wallet Top-Up (Base USDC — $0 Gas via x402 EIP-3009)</label>
+      <div class="packs" style="grid-template-columns:repeat(4, 1fr)">
+        <div class="pack" data-wusd="0.25">$0.25</div>
+        <div class="pack active" data-wusd="1">$1</div>
+        <div class="pack" data-wusd="5">$5</div>
+        <div class="pack" data-wusd="20">$20</div>
+      </div>
+      <label for="walletAmountInput">Or Custom Base USDC Amount ($0.10 - $500)</label>
+      <input id="walletAmountInput" type="number" min="0.10" max="500" step="0.05" value="1" />
+      <div id="walletStatus" class="muted" style="margin-top:10px">Connect MetaMask, Coinbase Wallet, or Rabby on Base (chainId 8453). You sign a gasless ERC-3009 USDC authorization; PayAI settles on-chain in ~2s.</div>
+      <div id="walletOkBox" style="display:none;margin-top:10px" class="banner ok"></div>
+      <div id="walletErrBox" style="display:none;margin-top:10px" class="banner err"></div>
+      <button class="primary" type="button" id="walletPayBtn">Pay with Browser Wallet (Base USDC — 0 Gas)</button>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">2. Credit / Debit Card (Stripe Checkout)</h2>
       <div class="packs">
         <div class="pack active" data-usd="5">$5</div>
         <div class="pack" data-usd="20">$20</div>
         <div class="pack" data-usd="100">$100</div>
       </div>
 
-      <label for="amountInput">Or Custom USD ($5 - $500)</label>
+      <label for="amountInput">Or Custom Card USD ($5 - $500)</label>
       <input id="amountInput" type="number" min="5" max="500" step="1" value="5" />
 
       <div id="stripeStatus" class="muted" style="margin-top:10px">
-        ${stripeConfigured ? 'Stripe Checkout enabled — instant USD balance credit.' : 'Note: Card Checkout activates once STRIPE_SECRET_KEY is configured on this server. Crypto rails below are live 24/7 right now.'}
+        ${stripeConfigured ? 'Stripe Checkout enabled — instant USD balance credit.' : 'Note: Card Checkout activates once STRIPE_SECRET_KEY is configured on this server. Browser Wallet Base USDC above is LIVE 24/7 right now.'}
       </div>
       <div id="errBox" style="display:none;margin-top:10px" class="banner err"></div>
-      <button class="primary" type="button" id="payBtn">${stripeConfigured ? 'Continue to Stripe Checkout' : 'Pay with Card (Setup Required)'}</button>
+      <button class="secondary" style="width:100%;margin-top:12px;padding:10px" type="button" id="payBtn">${stripeConfigured ? 'Continue to Stripe Checkout' : 'Pay with Card (Setup Required)'}</button>
     </div>
 
     <div class="card">
-      <h2 style="margin:0 0 8px;font-size:1.05rem">Crypto Rails (Live Immediately, Zero Registration Required)</h2>
+      <h2 style="margin:0 0 8px;font-size:1.05rem">3. Programmatic Crypto Rails (Live 24/7)</h2>
       <div class="muted"><strong>Base USDC (x402 v2):</strong> Pay directly to <code>${esc(payToEvm)}</code> via <code>PAYMENT-SIGNATURE</code> on any endpoint or top up wallet balance:</div>
-      <pre>POST ${esc(origin)}/v1/wallet/topup/x402?amountUsd=5.00</pre>
+      <pre>POST ${esc(origin)}/v1/wallet/topup/x402?amountUsd=1.00&amp;agentId=ag_...</pre>
       <div class="muted"><strong>Bitcoin Lightning (5+ sats):</strong></div>
       <pre>POST ${esc(origin)}/v1/wallet/deposit/lightning {"amountUsd": 1.00}</pre>
     </div>
   </div>
   <script>
-    const packs = document.querySelectorAll('.pack');
+    const stripePacks = document.querySelectorAll('[data-usd]');
+    const walletPacks = document.querySelectorAll('[data-wusd]');
     const amountInput = document.getElementById('amountInput');
+    const walletAmountInput = document.getElementById('walletAmountInput');
     const agentInput = document.getElementById('agentInput');
     const errBox = document.getElementById('errBox');
+    const walletErrBox = document.getElementById('walletErrBox');
+    const walletOkBox = document.getElementById('walletOkBox');
+    const walletPayBtn = document.getElementById('walletPayBtn');
     const newAgentBox = document.getElementById('newAgentBox');
 
-    packs.forEach((p) => {
+    stripePacks.forEach((p) => {
       p.addEventListener('click', () => {
-        packs.forEach((x) => x.classList.remove('active'));
+        stripePacks.forEach((x) => x.classList.remove('active'));
         p.classList.add('active');
         amountInput.value = p.dataset.usd;
       });
     });
 
+    walletPacks.forEach((p) => {
+      p.addEventListener('click', () => {
+        walletPacks.forEach((x) => x.classList.remove('active'));
+        p.classList.add('active');
+        walletAmountInput.value = p.dataset.wusd;
+      });
+    });
+
     document.getElementById('newAgentBtn').addEventListener('click', async () => {
       errBox.style.display = 'none';
+      walletErrBox.style.display = 'none';
       const r = await fetch('/v1/agents/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1145,14 +1225,155 @@ export function renderTopupHtml(origin, opts = {}) {
       });
       const j = await r.json();
       if (!r.ok) {
-        errBox.textContent = j.error || 'Failed to register agent';
-        errBox.style.display = 'block';
+        walletErrBox.textContent = j.error || 'Failed to register agent';
+        walletErrBox.style.display = 'block';
         return;
       }
       agentInput.value = j.agentId;
       newAgentBox.style.display = 'block';
       newAgentBox.className = 'banner ok';
       newAgentBox.innerHTML = 'Created <code>' + j.agentId + '</code>! Save your API key safely: <pre>' + j.apiKey + '</pre>';
+    });
+
+    walletPayBtn.addEventListener('click', async () => {
+      walletErrBox.style.display = 'none';
+      walletOkBox.style.display = 'none';
+      const aid = agentInput.value.trim();
+      if (!/^ag_[0-9a-f]{12}$/.test(aid)) {
+        walletErrBox.textContent = 'Enter a valid Agent ID (ag_...) or click "Create Keyless Key" above first.';
+        walletErrBox.style.display = 'block';
+        return;
+      }
+      const amt = Number(walletAmountInput.value);
+      if (!Number.isFinite(amt) || amt < 0.1 || amt > 500) {
+        walletErrBox.textContent = 'Enter a Base USDC amount between $0.10 and $500.00.';
+        walletErrBox.style.display = 'block';
+        return;
+      }
+      const eth = window.ethereum;
+      if (!eth || typeof eth.request !== 'function') {
+        walletErrBox.textContent = 'No browser wallet detected (MetaMask, Coinbase Wallet, or Rabby required).';
+        walletErrBox.style.display = 'block';
+        return;
+      }
+
+      const prevLabel = walletPayBtn.textContent;
+      walletPayBtn.disabled = true;
+      walletPayBtn.textContent = 'Connecting wallet & fetching x402 challenge...';
+      try {
+        const accounts = await eth.request({ method: 'eth_requestAccounts' });
+        const from = accounts && accounts[0];
+        if (!from) throw new Error('Wallet returned no active account.');
+
+        const currentChain = String(await eth.request({ method: 'eth_chainId' })).toLowerCase();
+        if (currentChain !== '0x2105') {
+          walletPayBtn.textContent = 'Switching wallet to Base Mainnet (8453)...';
+          try {
+            await eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x2105' }] });
+          } catch (switchErr) {
+            if (switchErr && (switchErr.code === 4902 || switchErr.code === -32603)) {
+              await eth.request({
+                method: 'wallet_addEthereumChain',
+                params: [{
+                  chainId: '0x2105',
+                  chainName: 'Base',
+                  nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+                  rpcUrls: ['https://mainnet.base.org'],
+                  blockExplorerUrls: ['https://basescan.org'],
+                }],
+              });
+            } else {
+              throw switchErr;
+            }
+          }
+        }
+
+        const topupPath = '/v1/wallet/topup/x402?amountUsd=' + encodeURIComponent(amt.toFixed(2)) + '&agentId=' + encodeURIComponent(aid);
+        const chalRes = await fetch(topupPath, { method: 'POST' });
+        const chalJson = await chalRes.json().catch(() => ({}));
+        if (chalRes.status !== 402 || !Array.isArray(chalJson.accepts) || !chalJson.accepts[0]) {
+          throw new Error(chalJson.error || 'Server did not return a valid x402 payment challenge.');
+        }
+        const accept = chalJson.accepts[0];
+        const randBytes = new Uint8Array(32);
+        crypto.getRandomValues(randBytes);
+        let nonceHex = '0x';
+        for (let i = 0; i < randBytes.length; i++) {
+          nonceHex += randBytes[i].toString(16).padStart(2, '0');
+        }
+        const validBefore = String(Math.floor(Date.now() / 1000) + Number(accept.maxTimeoutSeconds || 300));
+        const authorization = {
+          from,
+          to: accept.payTo,
+          value: String(accept.amount),
+          validAfter: '0',
+          validBefore,
+          nonce: nonceHex,
+        };
+        const typedData = {
+          types: {
+            EIP712Domain: [
+              { name: 'name', type: 'string' },
+              { name: 'version', type: 'string' },
+              { name: 'chainId', type: 'uint256' },
+              { name: 'verifyingContract', type: 'address' },
+            ],
+            TransferWithAuthorization: [
+              { name: 'from', type: 'address' },
+              { name: 'to', type: 'address' },
+              { name: 'value', type: 'uint256' },
+              { name: 'validAfter', type: 'uint256' },
+              { name: 'validBefore', type: 'uint256' },
+              { name: 'nonce', type: 'bytes32' },
+            ],
+          },
+          primaryType: 'TransferWithAuthorization',
+          domain: {
+            name: (accept.extra && accept.extra.name) || 'USD Coin',
+            version: (accept.extra && accept.extra.version) || '2',
+            chainId: 8453,
+            verifyingContract: accept.asset,
+          },
+          message: authorization,
+        };
+
+        walletPayBtn.textContent = 'Sign gasless $' + amt.toFixed(2) + ' USDC authorization in wallet...';
+        const signature = await eth.request({
+          method: 'eth_signTypedData_v4',
+          params: [from, JSON.stringify(typedData)],
+        });
+
+        walletPayBtn.textContent = 'Settling USDC via PayAI facilitator...';
+        const x402Payload = {
+          x402Version: 2,
+          resource: chalJson.resource,
+          accepted: accept,
+          payload: { signature, authorization },
+          extensions: chalJson.extensions || {},
+        };
+        const payHeaderB64 = btoa(JSON.stringify(x402Payload));
+
+        const settleRes = await fetch(topupPath, {
+          method: 'POST',
+          headers: { 'PAYMENT-SIGNATURE': payHeaderB64 },
+        });
+        const settleJson = await settleRes.json().catch(() => ({}));
+        if (!settleRes.ok || !settleJson.ok) {
+          throw new Error(settleJson.error || 'x402 settlement failed');
+        }
+
+        walletOkBox.style.display = 'block';
+        walletOkBox.innerHTML =
+          'Credited <strong>$' + settleJson.creditedUsd + ' USDC</strong> to <code>' + aid + '</code>! ' +
+          'New spendable balance: <strong>$' + settleJson.spendableUsd + '</strong>' +
+          '<pre>txId: ' + settleJson.txId + '\\n\\n# Start calling immediately with your ag_live_ key:\\ncurl -H "Authorization: Bearer YOUR_AG_LIVE_KEY" ${esc(origin)}/r/https://polymarket.com</pre>';
+      } catch (err) {
+        walletErrBox.textContent = (err && err.message) ? err.message : 'Wallet payment failed or cancelled.';
+        walletErrBox.style.display = 'block';
+      } finally {
+        walletPayBtn.disabled = false;
+        walletPayBtn.textContent = prevLabel;
+      }
     });
 
     document.getElementById('payBtn').addEventListener('click', async () => {

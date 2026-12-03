@@ -126,6 +126,7 @@ export class HouseUpstream {
     this.upstreamKey = opts.upstreamKey || ''
     this.houseMarginBps = opts.houseMarginBps ?? 2500
     this.searchFn = typeof opts.searchFn === 'function' ? opts.searchFn : runResilientWebSearch
+    this.readerFn = typeof opts.readerFn === 'function' ? opts.readerFn : fetchReadableMarkdownPage
 
     /** @type {Record<string, { in: string, out: string }>} verified live OpenRouter slugs + split rates */
     this.modelWholesalePer1M = {
@@ -743,7 +744,7 @@ export class HouseUpstream {
 
       case 'web.fetch_markdown': {
         const maxChars = Math.min(Math.max(Number(input.maxChars || 16_000), 200), 64_000)
-        const page = await fetchReadableMarkdownPage(String(input.url || ''), maxChars)
+        const page = await this.readerFn(String(input.url || ''), maxChars)
         return { wholesaleNano, output: page }
       }
 
@@ -801,7 +802,7 @@ export class HouseUpstream {
           }
         }
         const settled = await Promise.allSettled(
-          picked.map((r) => fetchReadableMarkdownPage(r.url, maxCharsPerPage, 8_000))
+          picked.map((r) => this.readerFn(r.url, maxCharsPerPage, 8_000))
         )
         const extractedPages = settled.map((res, idx) =>
           res.status === 'fulfilled'

@@ -51,6 +51,7 @@ export function createSwitchServer(opts = {}) {
     houseMarginBps: ledger.houseMarginBps,
     modelPricePerMillionUsd: opts.modelPricePerMillionUsd,
     searchFn: opts.searchFn,
+    readerFn: opts.readerFn,
   })
 
   const router = new SellerRouter({
@@ -115,6 +116,11 @@ export function createSwitchServer(opts = {}) {
   )
   /** @type {Map<string, number[]>} clientIp -> public funnel requests in last hour */
   const publicFunnelLimits = new Map()
+  /** @type {Map<string, number[]>} clientIp -> free /r/* and /q/* prefix timestamps in last 24h */
+  const prefixFreeIpUsage = new Map()
+  const maxFreePrefixCallsPerIpPerDay = Number(
+    opts.maxFreePrefixCallsPerIpPerDay ?? process.env.MAX_FREE_PREFIX_PER_IP_DAY ?? 3
+  )
   /** @type {Map<string, { expiresAt: number, data: object }>} cached free preview responses */
   const previewCache = new Map()
   const allowLoopbackInspectorForTest = Boolean(
@@ -136,6 +142,8 @@ export function createSwitchServer(opts = {}) {
       stripeRateLimits,
       maxStripeCheckoutsPerIpPerHour,
       publicFunnelLimits,
+      prefixFreeIpUsage,
+      maxFreePrefixCallsPerIpPerDay,
       previewCache,
       allowLoopbackInspectorForTest,
       publicOrigin,
@@ -270,6 +278,230 @@ async function handleHttpRequest(req, res, ctx) {
   if (method === 'GET' && pathname === '/x402-tester') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(renderX402TesterHtml(origin))
+    return
+  }
+
+  // 1C. Zero-SDK Instant URL Prefix Reader (`GET /r/<url>`) & Search (`GET /q/<query>`)
+  if (method === 'GET' && pathname.startsWith('/r/') && pathname.length > 3) {
+    let targetUrl
+    try {
+      targetUrl = extractPrefixTargetUrl(req.url)
+      const parsed = new URL(targetUrl)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only http:// and https:// URLs are permitted')
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      const isLoopbackHost = host === '127.0.0.1' || host === '::1'
+      if (!(ctx.allowLoopbackInspectorForTest && isLoopbackHost)) {
+        await assertSafePublicUrl(targetUrl)
+      }
+      targetUrl = parsed.href
+    } catch (err) {
+      sendJson(res, 400, { error: err.message })
+      return
+    }
+
+    const abortCtrl = createResponseAbortController(res)
+    const acceptJson = String(req.headers.accept || '').includes('application/json')
+    const hasAuthHeader = Boolean(req.headers.authorization || req.headers['payment-signature'] || req.headers['x-payment'])
+
+    if (!hasAuthHeader && canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)) {
+      try {
+        const houseRes = await house.executeSkill('web.fetch_markdown', { url: targetUrl, maxChars: 16_000 })
+        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+        if (acceptJson) {
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              mode: 'free_prefix',
+              freeRemainingToday: remaining,
+              topupUrl: `${origin}/topup`,
+              ...houseRes.output,
+            },
+            {
+              'X-Switch402-Mode': 'free_prefix',
+              'X-Switch402-Free-Remaining': String(remaining),
+            }
+          )
+        } else {
+          const md = formatPrefixReaderMarkdown(origin, houseRes.output, {
+            freeRemaining: remaining,
+            freeLimit: ctx.maxFreePrefixCallsPerIpPerDay,
+          })
+          sendMarkdown(res, 200, md, {
+            'X-Switch402-Mode': 'free_prefix',
+            'X-Switch402-Free-Remaining': String(remaining),
+          })
+        }
+      } catch (err) {
+        sendJson(res, 502, { error: err.message })
+      }
+      return
+    }
+
+    const capability = 'act:web.fetch_markdown'
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    if (hasPaymentSig && !router.canFulfill(capability)) {
+      sendJson(res, 503, { error: `No online P2P seller or House upstream available for ${capability} — your x402 payment was NOT settled.` })
+      return
+    }
+
+    const reserveNano = router.estimateBuyerReserveNano(capability, { url: targetUrl })
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: 'reader_markdown',
+      method: 'GET',
+      description: 'Zero-SDK clean Markdown URL reader (/r/<url>)',
+      reserveNano,
+      inputSchema: { type: 'object', properties: { url: { type: 'string' } } },
+      inputExample: { url: targetUrl },
+    })
+    if (!authResult) return
+
+    try {
+      const out = await router.routeAct({
+        buyerId: authResult.buyerId,
+        reservationId: authResult.reservationId,
+        skill: 'web.fetch_markdown',
+        input: { url: targetUrl, maxChars: 24_000 },
+        signal: abortCtrl.signal,
+      })
+      const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+      const hdrs = {
+        'X-Switch402-Receipt': out.settlement.receiptId,
+        'X-Switch402-Receipt-Url': receiptUrl,
+        'X-Switch402-Mode': out.mode,
+        'X-Switch402-Provider': out.provider,
+        'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+        ...(authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}),
+      }
+      if (acceptJson) {
+        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output }, hdrs)
+      } else {
+        sendMarkdown(res, 200, formatPrefixReaderMarkdown(origin, out.output, null), hdrs)
+      }
+    } catch (err) {
+      sendJson(res, 502, { error: err.message })
+    } finally {
+      if (authResult.isKeylessOmnibus) {
+        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      }
+    }
+    return
+  }
+
+  if (method === 'GET' && (pathname === '/q' || pathname.startsWith('/q/'))) {
+    const rawSeg = pathname.startsWith('/q/') ? pathname.slice(3) : ''
+    let queryText = ''
+    try {
+      queryText = decodeURIComponent(rawSeg).replace(/\+/g, ' ').trim()
+    } catch {
+      queryText = rawSeg.replace(/\+/g, ' ').trim()
+    }
+    if (!queryText) queryText = String(url.searchParams.get('q') || '').trim()
+    if (!queryText || queryText.length > 400) {
+      sendJson(res, 400, { error: 'Provide a non-empty search query via GET /q/<query> or GET /q?q=<query> (max 400 chars)' })
+      return
+    }
+
+    const abortCtrl = createResponseAbortController(res)
+    const acceptJson = String(req.headers.accept || '').includes('application/json')
+    const hasAuthHeader = Boolean(req.headers.authorization || req.headers['payment-signature'] || req.headers['x-payment'])
+
+    if (!hasAuthHeader && canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)) {
+      try {
+        const houseRes = await house.executeSkill('web.deep_extract', { q: queryText, maxPages: 2, maxCharsPerPage: 3000 })
+        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+        if (acceptJson) {
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              mode: 'free_prefix',
+              freeRemainingToday: remaining,
+              topupUrl: `${origin}/topup`,
+              ...houseRes.output,
+            },
+            {
+              'X-Switch402-Mode': 'free_prefix',
+              'X-Switch402-Free-Remaining': String(remaining),
+            }
+          )
+        } else {
+          const md = formatPrefixQueryMarkdown(origin, houseRes.output, {
+            freeRemaining: remaining,
+            freeLimit: ctx.maxFreePrefixCallsPerIpPerDay,
+          })
+          sendMarkdown(res, 200, md, {
+            'X-Switch402-Mode': 'free_prefix',
+            'X-Switch402-Free-Remaining': String(remaining),
+          })
+        }
+      } catch (err) {
+        sendJson(res, 502, { error: err.message })
+      }
+      return
+    }
+
+    const capability = 'act:web.deep_extract'
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    if (hasPaymentSig && !router.canFulfill(capability)) {
+      sendJson(res, 503, { error: `No online P2P seller or House upstream available for ${capability} — your x402 payment was NOT settled.` })
+      return
+    }
+
+    const reserveNano = router.estimateBuyerReserveNano(capability, { q: queryText })
+    const authResult = await resolveBuyerAndReserve({
+      req,
+      res,
+      ledger,
+      payments,
+      pathAndQuery: pathname + url.search,
+      capabilityName: 'query_deep_extract',
+      method: 'GET',
+      description: 'Zero-SDK instant web search + multi-page Markdown extract (/q/<query>)',
+      reserveNano,
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+      inputExample: { q: queryText },
+    })
+    if (!authResult) return
+
+    try {
+      const out = await router.routeAct({
+        buyerId: authResult.buyerId,
+        reservationId: authResult.reservationId,
+        skill: 'web.deep_extract',
+        input: { q: queryText, maxPages: 3, maxCharsPerPage: 4000 },
+        signal: abortCtrl.signal,
+      })
+      const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+      const hdrs = {
+        'X-Switch402-Receipt': out.settlement.receiptId,
+        'X-Switch402-Receipt-Url': receiptUrl,
+        'X-Switch402-Mode': out.mode,
+        'X-Switch402-Provider': out.provider,
+        'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+        ...(authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}),
+      }
+      if (acceptJson) {
+        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output }, hdrs)
+      } else {
+        sendMarkdown(res, 200, formatPrefixQueryMarkdown(origin, out.output, null), hdrs)
+      }
+    } catch (err) {
+      sendJson(res, 502, { error: err.message })
+    } finally {
+      if (authResult.isKeylessOmnibus) {
+        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      }
+    }
     return
   }
 
@@ -705,10 +937,18 @@ async function handleHttpRequest(req, res, ctx) {
 
   // 3. Wallet Deposit, Top-Up & Withdrawal Routes
   if (method === 'POST' && pathname === '/v1/wallet/topup/x402') {
-    const agent = authenticateBearer(req, ledger)
-    if (!agent) {
+    const bearerAgent = authenticateBearer(req, ledger)
+    let targetAgent = bearerAgent
+    if (!targetAgent) {
+      const rawId = String(url.searchParams.get('agentId') || url.searchParams.get('agent') || '').trim()
+      if (/^ag_[0-9a-f]{12}$/.test(rawId)) {
+        const candidate = ledger.getAgent(rawId)
+        if (candidate && !candidate.banned) targetAgent = candidate
+      }
+    }
+    if (!targetAgent) {
       sendJson(res, 401, {
-        error: 'Pass Authorization: Bearer <ag_live_key> to top up your account',
+        error: 'Pass Authorization: Bearer <ag_live_key> or ?agentId=ag_... to top up your account',
       })
       return
     }
@@ -729,7 +969,7 @@ async function handleHttpRequest(req, res, ctx) {
       pathAndQuery: pathname + url.search,
       name: 'switch402-wallet-topup',
       method: 'POST',
-      description: `Prepaid top-up of $${amountUsd} USD into Switch402 balance`,
+      description: `Prepaid top-up of $${amountUsd} USD into Switch406 balance`,
       requiredNano,
     })
 
@@ -742,17 +982,20 @@ async function handleHttpRequest(req, res, ctx) {
     const credit = await payments.verifyAndCreditX402({
       paymentHeader: String(sig),
       challengePayload: challenge.body,
-      targetAgentId: agent.id,
+      targetAgentId: targetAgent.id,
     })
     if (!credit.ok) {
       sendJson(res, 402, { error: credit.error }, challenge.headers)
       return
     }
+    const serialized = ledger.serializeAccount(targetAgent.id)
     sendJson(res, 200, {
       ok: true,
+      agentId: targetAgent.id,
       creditedUsd: credit.creditedUsd,
+      spendableUsd: serialized.spendableUsd,
       txId: credit.txId,
-      account: ledger.serializeAccount(agent.id),
+      ...(bearerAgent ? { account: serialized } : {}),
     })
     return
   }
@@ -878,15 +1121,26 @@ async function handleHttpRequest(req, res, ctx) {
   // 4. OpenAI-Compatible Inference Endpoint (`POST /v1/chat/completions`)
   if (method === 'POST' && pathname === '/v1/chat/completions') {
     const body = await readJsonBody(req)
-    const model = String(body.model || 'switch402/instant-test')
+    const rawModel = String(body.model || 'switch402/instant-test')
+    let grounded = null
+    try {
+      grounded = parseGroundedChatRequest(rawModel, body)
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, {
+        error: { message: err.message, type: 'invalid_request_error' },
+      })
+      return
+    }
+    const model = grounded ? grounded.baseModel : rawModel
     const capability = `llm:${model}`
     const isStream = Boolean(body.stream)
     const abortCtrl = createResponseAbortController(res)
 
-    // IP-capped onboarding: local demo calls on `switch402/instant-test` only
+    // IP-capped onboarding: local demo calls on `switch402/instant-test` only (never on grounded suffixes)
     const bearerAgent = authenticateBearer(req, ledger)
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (
+      !grounded &&
       model === 'switch402/instant-test' &&
       bearerAgent &&
       !bearerAgent.banned &&
@@ -939,17 +1193,40 @@ async function handleHttpRequest(req, res, ctx) {
       return
     }
 
-    if (hasPaymentSig && !router.canFulfill(capability)) {
+    if (
+      hasPaymentSig &&
+      (!router.canFulfill(capability) ||
+        (grounded && !router.canFulfill(`act:${grounded.groundingSkill}`)))
+    ) {
       sendJson(res, 503, {
         error: {
-          message: `No online P2P seller or House upstream currently available for ${capability} — your x402 payment was NOT settled.`,
+          message: `No online P2P seller or House upstream currently available for ${rawModel} — your x402 payment was NOT settled.`,
           type: 'capability_unavailable',
         },
       })
       return
     }
 
-    const reserveNano = router.estimateBuyerReserveNano(capability, body)
+    let skillReserveNano = 0n
+    let llmReserveNano
+    if (grounded) {
+      skillReserveNano = router.estimateBuyerReserveNano(
+        `act:${grounded.groundingSkill}`,
+        grounded.groundingInput
+      )
+      const estimatedBody = {
+        ...body,
+        model,
+        messages: [
+          { role: 'system', content: 'x'.repeat(6000) },
+          ...(Array.isArray(body.messages) ? body.messages : []),
+        ],
+      }
+      llmReserveNano = router.estimateBuyerReserveNano(capability, estimatedBody)
+    } else {
+      llmReserveNano = router.estimateBuyerReserveNano(capability, body)
+    }
+    const reserveNano = skillReserveNano + llmReserveNano
 
     const authResult = await resolveBuyerAndReserve({
       req,
@@ -957,9 +1234,11 @@ async function handleHttpRequest(req, res, ctx) {
       ledger,
       payments,
       pathAndQuery: pathname + url.search,
-      capabilityName: `chat_${model}`,
+      capabilityName: grounded ? `chat_${model}_${grounded.groundingMode}` : `chat_${model}`,
       method: 'POST',
-      description: 'OpenAI-compatible keyless chat completions across Claude, GPT-4o, Gemini, DeepSeek & Qwen',
+      description: grounded
+        ? `Grounded OpenAI chat completion with live ${grounded.groundingSkill} data + Ed25519 receipt`
+        : 'OpenAI-compatible keyless chat completions across Claude, GPT-4o, Gemini, DeepSeek & Qwen',
       reserveNano,
       inputSchema: {
         type: 'object',
@@ -970,15 +1249,54 @@ async function handleHttpRequest(req, res, ctx) {
         required: ['model', 'messages'],
       },
       inputExample: {
-        model: 'openai/gpt-4o-mini',
+        model: rawModel === 'switch402/instant-test' ? 'openai/gpt-4o-mini' : rawModel,
         messages: [{ role: 'user', content: 'Hello' }],
       },
     })
     if (!authResult) return
 
     const { buyerId, reservationId, isKeylessOmnibus } = authResult
+    let llmResId = reservationId
+    let skillOut = null
+    let chatBody = body
 
     try {
+      if (grounded) {
+        ledger.releaseReservation(reservationId)
+        const skillResId = ledger.reserve(buyerId, skillReserveNano, 'call')
+        llmResId = ledger.reserve(buyerId, llmReserveNano, 'call')
+        if (!skillResId || !llmResId) {
+          if (skillResId) ledger.releaseReservation(skillResId)
+          if (llmResId) ledger.releaseReservation(llmResId)
+          throw new Error('Failed to split grounded execution reservation')
+        }
+        try {
+          skillOut = await router.routeAct({
+            buyerId,
+            reservationId: skillResId,
+            skill: grounded.groundingSkill,
+            input: grounded.groundingInput,
+            signal: abortCtrl.signal,
+          })
+        } catch (skillErr) {
+          ledger.releaseReservation(llmResId)
+          throw skillErr
+        }
+        const groundingText = formatGroundedSystemPrompt(
+          origin,
+          grounded.groundingSkill,
+          skillOut
+        )
+        chatBody = {
+          ...body,
+          model,
+          messages: [
+            { role: 'system', content: groundingText },
+            ...(Array.isArray(body.messages) ? body.messages : []),
+          ],
+        }
+      }
+
       if (isStream) {
         let headersFlushed = false
         const flushSseHeader = () => {
@@ -993,9 +1311,9 @@ async function handleHttpRequest(req, res, ctx) {
 
         const out = await router.routeChat({
           buyerId,
-          reservationId,
+          reservationId: llmResId,
           model,
-          body,
+          body: chatBody,
           signal: abortCtrl.signal,
           onSseChunk: (chunk) => {
             if (res.writableEnded || res.destroyed) return
@@ -1003,10 +1321,12 @@ async function handleHttpRequest(req, res, ctx) {
             res.write(chunk)
           },
         })
+        const combinedNano = (skillOut ? skillOut.settlement.grossNano : 0n) + out.settlement.grossNano
         if (!res.writableEnded && !res.destroyed) {
           flushSseHeader()
+          const extra = skillOut ? ` grounding_receipt=${skillOut.settlement.receiptId} grounding_skill=${grounded.groundingSkill}` : ''
           res.write(
-            `: switch402-receipt=${out.settlement.receiptId} mode=${out.mode} cost_usd=${nanoToUsd(out.settlement.grossNano, 6)}\n\n`
+            `: switch402-receipt=${out.settlement.receiptId} mode=${out.mode} cost_usd=${nanoToUsd(combinedNano, 6)}${extra}\n\n`
           )
           res.end()
         }
@@ -1015,16 +1335,36 @@ async function handleHttpRequest(req, res, ctx) {
 
       const out = await router.routeChat({
         buyerId,
-        reservationId,
+        reservationId: llmResId,
         model,
-        body,
+        body: chatBody,
         signal: abortCtrl.signal,
       })
-      sendJson(res, 200, out.responseObj, {
+      const combinedNano = (skillOut ? skillOut.settlement.grossNano : 0n) + out.settlement.grossNano
+      const responsePayload = skillOut
+        ? {
+            ...out.responseObj,
+            switch402_grounding: {
+              skill: grounded.groundingSkill,
+              receiptId: skillOut.settlement.receiptId,
+              receiptUrl: `${origin}/v1/receipts/${skillOut.settlement.receiptId}`,
+              costUsd: nanoToUsd(skillOut.settlement.grossNano, 6),
+              latencyMs: skillOut.latencyMs,
+            },
+          }
+        : out.responseObj
+      sendJson(res, 200, responsePayload, {
         'X-Switch402-Receipt': out.settlement.receiptId,
         'X-Switch402-Mode': out.mode,
         'X-Switch402-Provider': out.provider,
-        'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+        'X-Switch402-Cost-Usd': nanoToUsd(combinedNano, 6),
+        ...(skillOut
+          ? {
+              'X-Switch402-Grounding-Skill': grounded.groundingSkill,
+              'X-Switch402-Grounding-Receipt': skillOut.settlement.receiptId,
+              'X-Switch402-Grounding-Receipt-Url': `${origin}/v1/receipts/${skillOut.settlement.receiptId}`,
+            }
+          : {}),
         ...(authResult.paymentResponseHeader
           ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
           : {}),
@@ -1946,6 +2286,197 @@ function sendJson(res, status, obj, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(body)
+}
+
+function sendMarkdown(res, status, text, extraHeaders = {}) {
+  const body = Buffer.from(String(text || ''), 'utf8')
+  res.writeHead(status, {
+    'Content-Type': 'text/markdown; charset=utf-8',
+    'Content-Length': String(body.length),
+    ...extraHeaders,
+  })
+  res.end(body)
+}
+
+function canUseIpWindow24h(storeMap, clientIp, limit) {
+  if (!storeMap) return true
+  if (limit <= 0) return false
+  const cutoff = Date.now() - 86_400_000
+  const recent = (storeMap.get(clientIp) || []).filter((ts) => ts >= cutoff)
+  storeMap.set(clientIp, recent)
+  return recent.length < limit
+}
+
+function recordIpWindow24h(storeMap, clientIp, limit) {
+  if (!storeMap) return 0
+  const now = Date.now()
+  const cutoff = now - 86_400_000
+  const recent = (storeMap.get(clientIp) || []).filter((ts) => ts >= cutoff)
+  recent.push(now)
+  storeMap.set(clientIp, recent)
+  if (storeMap.size > 5000) {
+    for (const [ip, arr] of storeMap.entries()) {
+      const kept = arr.filter((ts) => ts >= cutoff)
+      if (kept.length === 0) storeMap.delete(ip)
+    }
+  }
+  return Math.max(0, limit - recent.length)
+}
+
+function extractPrefixTargetUrl(rawReqUrl) {
+  const raw = String(rawReqUrl || '')
+  const idx = raw.indexOf('/r/')
+  let rest = idx >= 0 ? raw.slice(idx + 3) : ''
+  // Repair URL encoding if caller encoded the full URL segment
+  if (/^https?%3a/i.test(rest)) {
+    rest = decodeURIComponent(rest)
+  }
+  rest = rest.trim()
+  // Reverse-proxies/Node normalize `//` in paths to `/`: restore `https://` or `http://`
+  rest = rest.replace(/^(https?):\/+(?!\/)/i, '$1://')
+  if (!/^https?:\/\//i.test(rest)) {
+    rest = `https://${rest.replace(/^\/+/, '')}`
+  }
+  return rest
+}
+
+function formatPrefixReaderMarkdown(origin, output, freeMeta) {
+  const lines = []
+  if (freeMeta) {
+    lines.push(
+      `> [Switch406 Instant Reader — ${freeMeta.freeRemaining}/${freeMeta.freeLimit} free reads left today | Unlimited x402 ($0.008/read) or Bearer key: ${origin}/topup | Agent docs: ${origin}/llms.txt]`
+    )
+    lines.push('')
+  }
+  if (output?.title) lines.push(`# ${output.title}`)
+  if (output?.url) lines.push(`Source: ${output.url}`)
+  if (lines.length > 0) lines.push('')
+  lines.push(String(output?.markdown || ''))
+  return lines.join('\n')
+}
+
+function formatPrefixQueryMarkdown(origin, output, freeMeta) {
+  const lines = []
+  if (freeMeta) {
+    lines.push(
+      `> [Switch406 Instant Search — ${freeMeta.freeRemaining}/${freeMeta.freeLimit} free queries left today | Unlimited x402 ($0.015/search) or Bearer key: ${origin}/topup | Agent docs: ${origin}/llms.txt]`
+    )
+    lines.push('')
+  }
+  lines.push(`# Query: ${output?.query || ''}`)
+  lines.push(
+    `Engine: ${output?.engine || 'resilient-search'} | Results: ${output?.searchResultCount ?? 0} | Pages Extracted: ${output?.pagesExtracted ?? 0}`
+  )
+  lines.push('')
+  const sources = Array.isArray(output?.sources)
+    ? output.sources
+    : Array.isArray(output?.results)
+      ? output.results
+      : []
+  if (sources.length > 0) {
+    lines.push('## Sources')
+    for (const s of sources.slice(0, 8)) {
+      lines.push(`- [${s.title || s.url}](${s.url})${s.snippet ? ` — ${s.snippet}` : ''}`)
+    }
+    lines.push('')
+  }
+  if (output?.combinedMarkdown) {
+    lines.push(String(output.combinedMarkdown))
+  } else {
+    const pages = Array.isArray(output?.extractedPages) ? output.extractedPages : []
+    for (const p of pages) {
+      if (!p?.ok) continue
+      lines.push(`## ${p.title || p.searchTitle || p.url}`)
+      lines.push(`Source: ${p.url}`)
+      lines.push('')
+      lines.push(String(p.markdown || ''))
+      lines.push('')
+    }
+  }
+  return lines.join('\n')
+}
+
+function parseGroundedChatRequest(rawModel, body) {
+  const match = String(rawModel || '').match(/^(.+):(predict|alpha|web)$/i)
+  if (!match) return null
+  const baseModel = match[1].trim()
+  const groundingMode = match[2].toLowerCase()
+  const msgs = Array.isArray(body?.messages) ? body.messages : []
+  const userTexts = msgs
+    .filter((m) => m && (m.role === 'user' || !m.role))
+    .map((m) => {
+      if (typeof m.content === 'string') return m.content
+      if (Array.isArray(m.content)) {
+        return m.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join(' ')
+      }
+      return ''
+    })
+    .filter(Boolean)
+  const combinedText = userTexts.join('\n').trim()
+  const lastUserText = (userTexts[userTexts.length - 1] || combinedText || '').trim()
+
+  if (groundingMode === 'predict') {
+    const q = String(body?.groundingQuery || '').trim()
+    return {
+      baseModel,
+      groundingMode,
+      groundingSkill: 'predict.arb_scan',
+      groundingInput: { ...(q ? { q: q.slice(0, 80) } : {}), limit: 8 },
+    }
+  }
+
+  if (groundingMode === 'alpha') {
+    const evmMatch = combinedText.match(/0x[0-9a-fA-F]{40}/)
+    const solMatch = combinedText.match(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/)
+    const address = String(body?.address || evmMatch?.[0] || solMatch?.[0] || '').trim()
+    if (!address) {
+      const err = new Error(
+        'Model suffix :alpha requires a 0x... EVM token address or Solana mint in messages (or body.address)'
+      )
+      err.statusCode = 400
+      throw err
+    }
+    const chainMatch = combinedText.toLowerCase().match(/\b(base|solana|ethereum|arbitrum|bsc)\b/)
+    const chain = String(body?.chain || chainMatch?.[1] || '').trim().toLowerCase()
+    return {
+      baseModel,
+      groundingMode,
+      groundingSkill: 'chain.alpha_scan',
+      groundingInput: { address, ...(chain ? { chain } : {}) },
+    }
+  }
+
+  const q = String(body?.groundingQuery || lastUserText || '').trim().slice(0, 240)
+  if (!q) {
+    const err = new Error('Model suffix :web requires a non-empty user message or groundingQuery')
+    err.statusCode = 400
+    throw err
+  }
+  return {
+    baseModel,
+    groundingMode,
+    groundingSkill: 'web.deep_extract',
+    groundingInput: { q, maxPages: 2, maxCharsPerPage: 3000 },
+  }
+}
+
+function formatGroundedSystemPrompt(origin, skill, skillOut) {
+  const receiptId = skillOut?.settlement?.receiptId || ''
+  const receiptUrl = receiptId ? `${origin}/v1/receipts/${receiptId}` : origin
+  let compactJson = '{}'
+  try {
+    compactJson = JSON.stringify(skillOut?.output || {})
+  } catch {
+    compactJson = '{}'
+  }
+  if (compactJson.length > 5200) {
+    compactJson = `${compactJson.slice(0, 5200)}...`
+  }
+  return (
+    `[Switch406 Live Grounded Context — Skill: ${skill} | Ed25519 Receipt: ${receiptUrl}]\n` +
+    `Use ONLY this verified real-time payload to ground concrete facts, prices, odds, URLs, and risks, and cite the Switch406 receipt URL when appropriate:\n` +
+    compactJson
+  )
 }
 
 /**

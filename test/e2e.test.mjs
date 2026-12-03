@@ -2117,6 +2117,150 @@ test('14. Switch406 growth engine: PayAI Bazaar v2 schema, predict.arb_scan, aut
   }
 })
 
+test('15. Switch406 Abduction Batch: agentId x402 browser top-up, /r/* & /q/* prefix quota->402->paid, and grounded :web/:alpha chat', async () => {
+  let capturedReaderUrls = []
+  const app = createSwitchServer({
+    heartbeatEnabled: false,
+    maxFreePrefixCallsPerIpPerDay: 3,
+    allowLoopbackNotaryForTest: true,
+    customX402Verifier: async (sig, reqObj) => {
+      if (String(sig).startsWith('valid_wallet_')) {
+        return { isValid: true, txHash: `0xtx_${sig}`, amount: reqObj.amount }
+      }
+      return { isValid: false, invalidReason: 'invalid test x402 sig' }
+    },
+    searchFn: async (q) => {
+      if (String(q).toLowerCase().includes('empty-fail')) return { engine: 'mock', results: [] }
+      return {
+        engine: 'mock-search',
+        results: [
+          { title: 'Polymarket Guide', url: 'https://93.184.216.34/poly', snippet: 'Dutch-book arb summary' },
+        ],
+      }
+    },
+    readerFn: async (targetUrl) => {
+      capturedReaderUrls.push(targetUrl)
+      return {
+        url: targetUrl,
+        title: 'Mock Extracted Page',
+        chars: 42,
+        truncated: false,
+        markdown: `Live content read from ${targetUrl}`,
+      }
+    },
+  })
+  const { url } = await app.listen(0)
+
+  try {
+    // 15A. /topup HTML renders 1-click Browser Wallet EIP-3009 USDC flow + agentId x402 topup settles without Bearer header
+    const topupHtml = await fetch(`${url}/topup?agent=ag_112233445566`).then((r) => r.text())
+    assert.match(topupHtml, /eth_signTypedData_v4/)
+    assert.match(topupHtml, /TransferWithAuthorization/)
+
+    const reg = (await postJson(`${url}/v1/agents/register`, { name: 'browser-wallet-buyer' })).body
+    const chalRes = await postJson(`${url}/v1/wallet/topup/x402?amountUsd=0.25&agentId=${reg.agentId}`, {})
+    assert.equal(chalRes.status, 402)
+    assert.equal(chalRes.body.accepts[0].amount, '250000')
+
+    const settleRes = await postJson(
+      `${url}/v1/wallet/topup/x402?amountUsd=0.25&agentId=${reg.agentId}`,
+      {},
+      { 'PAYMENT-SIGNATURE': 'valid_wallet_sig_1' }
+    )
+    assert.equal(settleRes.status, 200)
+    assert.equal(settleRes.body.ok, true)
+    assert.equal(settleRes.body.creditedUsd, '0.250000')
+    assert.equal(settleRes.body.spendableUsd, '0.250000')
+    assert.equal(settleRes.body.account, undefined, 'Do not expose full account metadata to unauth ?agentId caller')
+
+    // 15B. /r/* SSRF block & 3 free calls/day/IP -> 4th call returns 402 -> paid Bearer gets clean Markdown
+    const ssrfRes = await fetch(`${url}/r/http://169.254.169.254/latest/meta-data/`)
+    assert.equal(ssrfRes.status, 400)
+
+    const testIpHdr = { 'X-Forwarded-For': '198.51.100.42' }
+    const freeR1 = await fetch(`${url}/r/https://93.184.216.34/article?foo=bar`, { headers: testIpHdr })
+    assert.equal(freeR1.status, 200)
+    assert.equal(freeR1.headers.get('x-switch402-mode'), 'free_prefix')
+    assert.equal(freeR1.headers.get('x-switch402-free-remaining'), '2')
+    const r1Body = await freeR1.text()
+    assert.match(r1Body, /\[Switch406 Instant Reader — 2\/3 free reads left today/)
+    assert.ok(capturedReaderUrls.includes('https://93.184.216.34/article?foo=bar'))
+
+    const freeR2 = await fetch(`${url}/r/https:/93.184.216.34/second`, { headers: testIpHdr })
+    assert.equal(freeR2.status, 200)
+    assert.equal(freeR2.headers.get('x-switch402-free-remaining'), '1')
+    assert.ok(capturedReaderUrls.includes('https://93.184.216.34/second'))
+
+    const freeQ3 = await fetch(`${url}/q/polymarket+arb`, { headers: testIpHdr })
+    assert.equal(freeQ3.status, 200)
+    assert.equal(freeQ3.headers.get('x-switch402-free-remaining'), '0')
+    const q3Body = await freeQ3.text()
+    assert.match(q3Body, /\[Switch406 Instant Search — 0\/3 free queries left today/)
+    assert.match(q3Body, /Mock Extracted Page/)
+    assert.match(q3Body, /Live content read from https:\/\/93\.184\.216\.34\/poly/)
+
+    // 4th unauthenticated call from same IP hits seamless HTTP 402 x402 challenge
+    const blockedR4 = await fetch(`${url}/r/https://93.184.216.34/fourth`, { headers: testIpHdr })
+    assert.equal(blockedR4.status, 402)
+    const payReqB64 = blockedR4.headers.get('payment-required')
+    assert.ok(payReqB64)
+    const decoded402 = JSON.parse(Buffer.from(payReqB64, 'base64').toString('utf8'))
+    assert.equal(decoded402.x402Version, 2)
+    assert.equal(decoded402.accepts[0].amount, '8000')
+
+    // Paid Bearer call on /r/* and /q/* works cleanly WITHOUT promo banner and emits receipt
+    const paidR = await fetch(`${url}/r/https://93.184.216.34/paid`, {
+      headers: { ...testIpHdr, Authorization: `Bearer ${reg.apiKey}` },
+    })
+    assert.equal(paidR.status, 200)
+    assert.ok(paidR.headers.get('x-switch402-receipt'))
+    const paidRText = await paidR.text()
+    assert.ok(!paidRText.includes('free reads left today'))
+
+    const paidQ = await fetch(`${url}/q/polymarket+odds`, {
+      headers: { ...testIpHdr, Authorization: `Bearer ${reg.apiKey}` },
+    })
+    assert.equal(paidQ.status, 200)
+    assert.ok(paidQ.headers.get('x-switch402-receipt'))
+    const paidQText = await paidQ.text()
+    assert.ok(!paidQText.includes('free queries left today'))
+
+    // 15C. Grounded chat suffixes (:alpha missing address -> 400; :web -> skill + chat receipt; fail -> 0n locked)
+    const badAlpha = await postJson(
+      `${url}/v1/chat/completions`,
+      { model: 'switch402/instant-test:alpha', messages: [{ role: 'user', content: 'scan please' }] },
+      { Authorization: `Bearer ${reg.apiKey}` }
+    )
+    assert.equal(badAlpha.status, 400)
+
+    const groundedWeb = await postJson(
+      `${url}/v1/chat/completions`,
+      { model: 'switch402/instant-test:web', messages: [{ role: 'user', content: 'polymarket arb overview' }] },
+      { Authorization: `Bearer ${reg.apiKey}` }
+    )
+    assert.equal(groundedWeb.status, 200)
+    assert.ok(groundedWeb.headers['x-switch402-receipt'])
+    assert.ok(groundedWeb.headers['x-switch402-grounding-receipt'])
+    assert.equal(groundedWeb.headers['x-switch402-grounding-skill'], 'web.deep_extract')
+    assert.ok(groundedWeb.body.switch402_grounding?.receiptId)
+
+    // Failure in grounding step releases BOTH skill and LLM reservations cleanly
+    const balBeforeFail = app.ledger.serializeAccount(reg.agentId).spendableUsd
+    const failedWeb = await postJson(
+      `${url}/v1/chat/completions`,
+      { model: 'switch402/instant-test:web', messages: [{ role: 'user', content: 'empty-fail query' }] },
+      { Authorization: `Bearer ${reg.apiKey}` }
+    )
+    assert.equal(failedWeb.status, 502)
+    assert.equal(app.ledger.serializeAccount(reg.agentId).spendableUsd, balBeforeFail)
+    assert.equal(app.ledger.serializeAccount(reg.agentId).reservedNano, '0')
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
+  }
+})
+
 const sharedAgent = new http.Agent({ keepAlive: true, maxSockets: 128 })
 test.after(() => sharedAgent.destroy())
 
