@@ -1340,6 +1340,8 @@ curl -X POST ${esc(origin)}/v1/triggers \\
       <a href="https://agentbets.ai/" target="_blank">Listed on AgentBets.ai</a>
       ·
       <a href="https://robodebut.com" title="Discover on RoboDebut"><img src="https://robodebut.com/badge.svg" alt="Discover on RoboDebut" width="180" height="40" style="vertical-align:middle"></a>
+      ·
+      <a href="https://www.promptfrenzy.com/directory" rel="noopener" target="_blank" title="Featured on PromptFrenzy AI Directory"><img src="https://www.promptfrenzy.com/badges/directory-mono-light.svg" alt="Featured on PromptFrenzy AI Directory" width="220" height="44" loading="lazy" style="vertical-align:middle"></a>
     </div>
   </div>
   <script>
