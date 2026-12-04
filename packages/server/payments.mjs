@@ -244,6 +244,12 @@ export class PaymentEngine {
           peekedPayload = null
         }
       }
+      const payerAddress =
+        peekedPayload?.payload?.authorization?.from ||
+        peekedPayload?.payload?.from ||
+        peekedPayload?.payload?.payer ||
+        peekedPayload?.payer ||
+        null
       const requestedNet = peekedPayload?.accepted?.network || peekedPayload?.network || null
       const requirement =
         (requestedNet &&
@@ -384,6 +390,7 @@ export class PaymentEngine {
         creditedNano: creditNano,
         creditedUsd: nanoToUsd(creditNano),
         txId: txKey,
+        payerKey: payerAddress ? `w:${String(payerAddress).toLowerCase()}` : null,
         paymentResponseHeader,
       }
     } finally {

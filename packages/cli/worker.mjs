@@ -32,6 +32,7 @@ export class SwitchWorker extends EventEmitter {
     this.localOpenAiKey = opts.localOpenAiKey || 'ollama'
     this.maxConcurrency = opts.maxConcurrency ?? 8
     this.autoReconnect = opts.autoReconnect ?? true
+    this.daemonMode = opts.daemonMode ?? false
 
     this.ws = null
     this.sessionId = null
@@ -45,7 +46,28 @@ export class SwitchWorker extends EventEmitter {
 
   async start() {
     this._stopped = false
-    return this._connectOnce()
+    try {
+      return await this._connectOnce()
+    } catch (err) {
+      this._scheduleReconnect()
+      throw err
+    }
+  }
+
+  _scheduleReconnect() {
+    if (this._stopped || !this.autoReconnect) return
+    if (this._reconnectTimer) return
+    this._reconnectAttempt += 1
+    const base = Math.min(1500 * Math.pow(2, this._reconnectAttempt - 1), 60_000)
+    const jitter = Math.floor(Math.random() * 500)
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null
+      this._connectOnce().catch((err) => {
+        this.emit('error', err)
+        this._scheduleReconnect()
+      })
+    }, base + jitter)
+    if (!this.daemonMode) this._reconnectTimer.unref()
   }
 
   stop() {
@@ -119,17 +141,10 @@ export class SwitchWorker extends EventEmitter {
         this.emit('disconnected', { code, reason })
         if (!welcomed) {
           reject(new Error(`Socket closed before WELCOME (${code}): ${reason}`))
+          this._scheduleReconnect()
           return
         }
-        if (!this._stopped && this.autoReconnect) {
-          this._reconnectAttempt += 1
-          const base = Math.min(1500 * Math.pow(2, this._reconnectAttempt - 1), 30_000)
-          const jitter = Math.floor(Math.random() * 500)
-          this._reconnectTimer = setTimeout(() => {
-            this._connectOnce().catch((err) => this.emit('error', err))
-          }, base + jitter)
-          this._reconnectTimer.unref()
-        }
+        this._scheduleReconnect()
       })
 
       ws.on('error', (err) => {

@@ -2941,10 +2941,10 @@ test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana
 
     // 18F. Lean MCP profile (10 tools) + Batch predict.arb_scan + Python SDK smoke check
     const leanMcp = await postJson(`${url}/mcp?profile=lean`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
-    assert.equal(leanMcp.body.result.tools.length, 10)
+    assert.equal(leanMcp.body.result.tools.length, 7)
     const leanNames = leanMcp.body.result.tools.map((t) => t.name)
+    assert.ok(leanNames.includes('token_verdict'))
     assert.ok(leanNames.includes('proxy_x402'))
-    assert.ok(leanNames.includes('kv_state'))
     assert.ok(leanNames.includes('manage_trigger'))
 
     const arbBatch = await postJson(

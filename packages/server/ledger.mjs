@@ -107,6 +107,7 @@ export class NanoLedger {
     this.recentReceipts = []
     /** @type {Map<string, any>} receiptId -> full verifiable receipt (capped at 5000 in RAM) */
     this.receiptById = new Map()
+    this._analyticsFd = undefined
     /** @type {Map<string, Array<{ ts: number, amountNano: bigint }>>} agentId -> withdrawals */
     this.withdrawHistory = new Map()
 
@@ -137,6 +138,14 @@ export class NanoLedger {
         // ignore already closed
       }
       this._walFd = null
+    }
+    if (typeof this._analyticsFd === 'number') {
+      try {
+        fs.closeSync(this._analyticsFd)
+      } catch {
+        // ignore already closed
+      }
+      this._analyticsFd = undefined
     }
   }
 
@@ -720,7 +729,7 @@ export class NanoLedger {
   /**
    * Reserve spendable balance in RAM before streaming an execution call or withdrawal.
    */
-  reserve(agentId, maxCostNano, kind = 'call', subKeyId = null) {
+  reserve(agentId, maxCostNano, kind = 'call', subKeyId = null, payerKey = null) {
     const amt = BigInt(maxCostNano)
     if (amt < 0n) throw new Error('Negative reservation')
     const acct = this.accounts.get(agentId)
@@ -736,6 +745,7 @@ export class NanoLedger {
       amountNano: amt,
       kind,
       subKeyId: subKeyId || null,
+      payerKey: payerKey || null,
       createdAt: Date.now(),
     })
     return reservationId
@@ -838,7 +848,9 @@ export class NanoLedger {
     if (!seller) throw new Error(`Unknown seller: ${sellerId}`)
     if (buyerId === sellerId) throw new Error('Self-dealing prohibited')
 
-    const subKeyId = reservationId ? this.reservations.get(reservationId)?.subKeyId || null : null
+    const rsvForMeta = reservationId ? this.reservations.get(reservationId) : null
+    const subKeyId = rsvForMeta?.subKeyId || null
+    const payerKey = rsvForMeta?.payerKey || null
     const gross = this._consumeBuyerFunds(buyer, BigInt(grossNano), reservationId)
 
     // Third-party referrer only (blocks 2-wallet buyer<->seller wash-rebate loops)
@@ -882,6 +894,7 @@ export class NanoLedger {
       platformNano: split.platformNano.toString(),
       referrerNano: split.referrerNano.toString(),
       ...(subKeyId ? { subKeyId } : {}),
+      ...(payerKey ? { payerKey } : {}),
     }
 
     this._applyEvent(event)
@@ -922,6 +935,7 @@ export class NanoLedger {
     let wholesale = BigInt(wholesaleNano)
     const rsv = reservationId ? this.reservations.get(reservationId) : null
     const subKeyId = rsv?.subKeyId || null
+    const payerKey = rsv?.payerKey || null
     let split
     if (buyerTotalOverrideNano !== null && buyerTotalOverrideNano !== undefined) {
       let buyerTotal = BigInt(buyerTotalOverrideNano)
@@ -966,6 +980,7 @@ export class NanoLedger {
       platformNetMarginNano: split.platformNetMarginNano.toString(),
       referrerNano: split.referrerNano.toString(),
       ...(subKeyId ? { subKeyId } : {}),
+      ...(payerKey ? { payerKey } : {}),
     }
 
     this._applyEvent(event)
@@ -999,6 +1014,7 @@ export class NanoLedger {
     if (gross < 0n) throw new Error('grossNano must be non-negative')
     const rsv = reservationId ? this.reservations.get(reservationId) : null
     const subKeyId = rsv?.subKeyId || null
+    const payerKey = rsv?.payerKey || null
     if (rsv && gross > rsv.amountNano) gross = rsv.amountNano
 
     this._consumeBuyerFunds(buyer, gross, reservationId)
@@ -1027,6 +1043,7 @@ export class NanoLedger {
       platformNano: platformNano.toString(),
       referrerNano: referrerNano.toString(),
       ...(subKeyId ? { subKeyId } : {}),
+      ...(payerKey ? { payerKey } : {}),
     }
 
     this._applyEvent(event)
@@ -1765,7 +1782,37 @@ export class NanoLedger {
     }
   }
 
+  _appendAnalytics(ev) {
+    try {
+      if (!this.dataDir) return
+      if (this._analyticsFd === undefined) {
+        this._analyticsFd = fs.openSync(path.join(this.dataDir, 'analytics.jsonl'), 'a')
+      }
+      if (this._analyticsFd === null) return
+      const slim = {
+        type: ev.type,
+        ts: ev.ts,
+        capability: ev.capability || null,
+        buyerId: ev.buyerId || ev.agentId || null,
+        payerKey: ev.payerKey || null,
+        grossNano: ev.grossNano ?? ev.buyerTotalNano ?? '0',
+        units: ev.units ?? 1,
+      }
+      fs.writeSync(this._analyticsFd, JSON.stringify(slim) + '\n')
+    } catch {
+      // Analytics must never break settlement
+    }
+  }
+
   _appendWal(ev) {
+    if (
+      ev.type === 'SETTLE_P2P' ||
+      ev.type === 'SETTLE_HOUSE' ||
+      ev.type === 'SETTLE_PLATFORM' ||
+      ev.type === 'SANDBOX_USE'
+    ) {
+      this._appendAnalytics(ev)
+    }
     if (this._walFd === null) return
     fs.writeSync(this._walFd, `${JSON.stringify(ev)}\n`)
     this._walEventsSinceCompact += 1

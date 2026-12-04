@@ -423,10 +423,17 @@ Quick test:
       handlers,
       localOpenAiUrl,
       localOpenAiKey: flags['local-key'] || 'ollama',
+      daemonMode: true,
     })
 
     attachWorkerEventLogs(worker, serverUrl, apiKey)
-    await worker.start()
+    try {
+      await worker.start()
+    } catch (err) {
+      console.error(
+        `[worker] initial connect failed (${err.message || err}) — auto-reconnect is active, retrying in background`
+      )
+    }
     return
   }
 

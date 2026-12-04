@@ -3,6 +3,7 @@ import { canonicalJsonString } from './upstream.mjs'
 
 export const NOTARIZED_CACHE_SKILLS = Object.freeze({
   'chain.alpha_scan': { defaultMaxAgeMs: 60_000, maxAgeMs: 10 * 60_000 },
+  'token.verdict': { defaultMaxAgeMs: 60_000, maxAgeMs: 10 * 60_000 },
   'predict.arb_scan': { defaultMaxAgeMs: 60_000, maxAgeMs: 5 * 60_000 },
   'web.fetch_markdown': { defaultMaxAgeMs: 10 * 60_000, maxAgeMs: 10 * 60_000 },
   'web.deep_extract': { defaultMaxAgeMs: 5 * 60_000, maxAgeMs: 10 * 60_000 },

@@ -1,4 +1,6 @@
 import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { acceptWebSocketUpgrade, nanoToUsd, sha256Hex, signEd25519, usdToNano } from '../protocol/index.mjs'
 import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
@@ -1052,6 +1054,22 @@ export function switch406BotPaywall() {
     return
   }
 
+  if (method === 'GET' && pathname === '/v1/admin/metrics') {
+    const adminToken = process.env.ADMIN_TOKEN || ''
+    if (!adminToken) {
+      sendJson(res, 404, { error: 'Not found' })
+      return
+    }
+    const bearer = String(req.headers.authorization || '').replace(/^bearer\s+/i, '')
+    const keyParam = String(url.searchParams.get('key') || '')
+    if (bearer !== adminToken && keyParam !== adminToken) {
+      sendJson(res, 401, { error: 'Invalid admin credentials' })
+      return
+    }
+    sendJson(res, 200, computeFunnelMetrics(ledger))
+    return
+  }
+
   if (method === 'GET' && pathname === '/v1/creators') {
     sendJson(res, 200, { creators: router.listOnlineCreators(origin) })
     return
@@ -2014,7 +2032,7 @@ export function switch406BotPaywall() {
     const cacheCfg = cacheableSkillConfig(skill)
     if (isFastRoute && !cacheCfg) {
       sendJson(res, 400, {
-        error: `/v1/fast/${skill} is not cache-eligible. Supported fast skills: chain.alpha_scan, predict.arb_scan, web.fetch_markdown, web.deep_extract`,
+        error: `/v1/fast/${skill} is not cache-eligible. Supported fast skills: token.verdict, chain.alpha_scan, predict.arb_scan, web.fetch_markdown, web.deep_extract`,
       })
       return
     }
@@ -3443,6 +3461,108 @@ function consumeIpRateWindow(storeMap, key, maxPerHour) {
 /**
  * Resolve Buyer from `Authorization: Bearer` OR keyless `PAYMENT-SIGNATURE` (`x402`).
  */
+const ANALYTICS_EXCLUDED_BUYERS = new Set([
+  'ag_heartbeat_buyer',
+  'ag_commons_pool',
+  '_switch402_heartbeat_buyer',
+])
+
+function computeFunnelMetrics(ledger) {
+  const out = {
+    generatedUtc: new Date().toISOString(),
+    note: 'Counts exclude house/heartbeat system buyers and zero-cost sandbox calls. Keyless x402 payers keyed by wallet (w:), balance payers by agent (a:). Data accrues from analytics rollout forward; pre-rollout history is not included.',
+    windows: {},
+    byCapability28d: {},
+    byType28d: {},
+    sandbox: { calls28d: 0, distinctAgents28d: 0 },
+  }
+  if (!ledger.dataDir) return { ...out, error: 'no dataDir' }
+  const file = path.join(ledger.dataDir, 'analytics.jsonl')
+  if (!fs.existsSync(file)) return { ...out, error: 'no analytics data yet' }
+
+  const now = Date.now()
+  const windows = { last24h: 86_400_000, last7d: 7 * 86_400_000, last28d: 28 * 86_400_000, allTime: Infinity }
+  const stats = {}
+  for (const name of Object.keys(windows)) {
+    stats[name] = { payers: new Map(), revenueNano: 0n, paidCalls: 0 }
+  }
+  const capRev = new Map()
+  const typeRev = new Map()
+  const payerDays = new Map()
+  const sandboxAgents = new Set()
+  let sandboxCalls28 = 0
+
+  let lines
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n')
+  } catch {
+    return { ...out, error: 'analytics unreadable' }
+  }
+  for (const line of lines) {
+    if (!line) continue
+    let ev
+    try {
+      ev = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const ts = Number(ev.ts) || 0
+    const age = now - ts
+    const gross = BigInt(ev.grossNano || '0')
+    const buyerId = String(ev.buyerId || '')
+    const excluded = ANALYTICS_EXCLUDED_BUYERS.has(buyerId)
+
+    if (ev.type === 'SANDBOX_USE') {
+      if (age <= windows.last28d) {
+        sandboxCalls28 += 1
+        if (buyerId) sandboxAgents.add(buyerId)
+      }
+      continue
+    }
+    if (!ev.type.startsWith('SETTLE_')) continue
+
+    const payerKey = ev.payerKey || (buyerId ? `a:${buyerId}` : null) || 'unknown'
+    const day = new Date(ts).toISOString().slice(0, 10)
+    if (!payerDays.has(payerKey)) payerDays.set(payerKey, new Set())
+    if (age <= windows.last28d) payerDays.get(payerKey).add(day)
+
+    if (excluded) continue
+    for (const [name, span] of Object.entries(windows)) {
+      if (age <= span) {
+        const s = stats[name]
+        s.paidCalls += 1
+        s.revenueNano += gross
+        s.payers.set(payerKey, (s.payers.get(payerKey) || 0n) + gross)
+      }
+    }
+    if (age <= windows.last28d) {
+      const cap = ev.capability || 'unknown'
+      capRev.set(cap, (capRev.get(cap) || 0n) + gross)
+      typeRev.set(ev.type, (typeRev.get(ev.type) || 0n) + gross)
+    }
+  }
+
+  for (const [name, s] of Object.entries(stats)) {
+    out.windows[name] = {
+      distinctPayers: s.payers.size,
+      paidCalls: s.paidCalls,
+      grossUsd: nanoToUsd(s.revenueNano, 6),
+    }
+  }
+  const repeat = [...payerDays.entries()].filter(([, days]) => days.size >= 2)
+  out.windows.last28d.repeatPayers = repeat.length
+  out.windows.last28d.oneShotPayers = Math.max(0, out.windows.last28d.distinctPayers - repeat.length)
+
+  const toSorted = (m) =>
+    Object.fromEntries(
+      [...m.entries()].sort((a, b) => (b[1] > a[1] ? 1 : -1)).map(([k, v]) => [k, nanoToUsd(v, 6)])
+    )
+  out.byCapability28d = toSorted(capRev)
+  out.byType28d = toSorted(typeRev)
+  out.sandbox = { calls28d: sandboxCalls28, distinctAgents28d: sandboxAgents.size }
+  return out
+}
+
 async function resolveBuyerAndReserve({
   req,
   res,
@@ -3504,9 +3624,15 @@ async function resolveBuyerAndReserve({
         return null
       }
     }
-    const reservationId = ledger.reserve(agent.id, reserveNano, 'call', subKey ? subKey.id : null)
+    const reservationId = ledger.reserve(
+      agent.id,
+      reserveNano,
+      'call',
+      subKey ? subKey.id : null,
+      `a:${agent.id}`
+    )
     if (reservationId) {
-      return { buyerId: agent.id, reservationId, isKeylessOmnibus: false }
+      return { buyerId: agent.id, reservationId, isKeylessOmnibus: false, payerKey: `a:${agent.id}` }
     }
     sendJson(
       res,
@@ -3534,7 +3660,8 @@ async function resolveBuyerAndReserve({
       sendJson(res, 402, { error: credit.error, topupUrl }, challenge.headers)
       return null
     }
-    const reservationId = ledger.reserve(credit.agentId, reserveNano, 'call')
+    const payerKey = credit.payerKey || `a:${credit.agentId}`
+    const reservationId = ledger.reserve(credit.agentId, reserveNano, 'call', null, payerKey)
     if (!reservationId) {
       if (credit.isKeylessOmnibus) {
         ledger.sweepAccountSpendableToTreasury(credit.agentId)
@@ -3551,6 +3678,7 @@ async function resolveBuyerAndReserve({
       buyerId: credit.agentId,
       reservationId,
       isKeylessOmnibus: credit.isKeylessOmnibus,
+      payerKey,
       paymentResponseHeader: credit.paymentResponseHeader || null,
     }
   }
@@ -3891,6 +4019,20 @@ async function handleRemoteMcp(req, res, ctx) {
           apiKey: { type: 'string', description: 'Optional ag_live_... key (if not passed in Authorization header)' },
         },
         required: ['skill'],
+      },
+    },
+    {
+      name: 'token_verdict',
+      description:
+        'Pre-trade token verdict ($0.010/call): letter grade A-F, one-line verdict, safety & momentum scores, honeypot/tax flags for any token on Base, Solana, ETH, Arb, BSC. $0.00 charged if no on-chain data exists. Call before every swap.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          address: { type: 'string', description: 'Token contract (0x... EVM or Base58 Solana mint)' },
+          chain: { type: 'string', description: 'base (default for 0x), solana, ethereum, arbitrum, or bsc' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['address'],
       },
     },
     {
@@ -4270,15 +4412,12 @@ async function handleRemoteMcp(req, res, ctx) {
 
   const mcpProfile = new URL(req.url || '/', origin).searchParams.get('profile') || 'default'
   const LEAN_MCP_TOOLS = new Set([
-    'predict_arb_scan',
+    'token_verdict',
     'alpha_scan',
-    'deep_extract',
     'act',
     'proxy_x402',
-    'kv_state',
     'manage_trigger',
     'create_subkey',
-    'create_escrow',
     'wallet_status',
   ])
   const HIDDEN_VANITY_MCP_TOOLS = new Set([
@@ -4748,6 +4887,18 @@ async function handleRemoteMcp(req, res, ctx) {
         const skill = String(toolArgs.skill || '').replace(/^act:/, '')
         const input = toolArgs.input || {}
         return okResult(await runActForMcpAgent(agent, skill, input))
+      }
+
+      if (toolName === 'token_verdict') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'token.verdict', {
+            address: toolArgs.address,
+            ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+          })
+        )
       }
 
       if (toolName === 'alpha_scan') {

@@ -174,6 +174,7 @@ export class HouseUpstream {
       'web.deep_extract': '0.0120',
       'image.generate': '0.0480',
       'chain.alpha_scan': '0.0200',
+      'token.verdict': '0.0080',
       'oracle.quorum_verify': '0.0200',
       'predict.arb_scan': '0.0160',
       '@switch406/whale-token-audit': '0.0240',
@@ -265,6 +266,18 @@ export class HouseUpstream {
           required: ['address'],
         },
         example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' },
+      },
+      'token.verdict': {
+        description: 'Pre-trade token verdict for trading agents: letter grade (A-F), one-line verdict, safety score, honeypot/tax flags, liquidity and momentum for any Base, Solana, Ethereum, Arbitrum or BSC token. $0.00 charged if no on-chain data exists. Use before every swap.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            address: { type: 'string', description: 'Token contract address (0x... EVM or Base58 Solana mint)' },
+            chain: { type: 'string', description: 'Chain: base (default for 0x), solana (auto for Base58), ethereum, arbitrum, bsc' },
+          },
+          required: ['address'],
+        },
+        example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' },
       },
       'chain.alpha_scan': {
         description: 'Multi-chain (Base, Solana, Ethereum, Arbitrum, BSC) pre-trade security + DEX velocity + holder concentration + momentum/safety verdict (0-100)',
@@ -884,6 +897,70 @@ export class HouseUpstream {
         const rawChain = String(input.chain || '').trim().toLowerCase()
         const report = await fetchAlphaScanReport(rawAddress, rawChain)
         return { wholesaleNano, output: report }
+      }
+
+      case 'token.verdict': {
+        const rawAddress = String(input.address ?? input.token ?? '').trim()
+        const rawChain = String(input.chain || '').trim().toLowerCase()
+        const report = await fetchAlphaScanReport(rawAddress, rawChain)
+        const liquidityUsd = Number(report?.market?.liquidityUsd ?? 0) || 0
+        const priceUsd = Number(report?.market?.priceUsd ?? 0) || 0
+        const hasMarket = liquidityUsd > 0 || priceUsd > 0
+        const hasSecurity = Boolean(report?.security)
+        const isContract = report?.token?.isContract !== false
+        if (!hasMarket && !hasSecurity && !isContract) {
+          throw new Error('token.verdict found no on-chain data for this address — auto-refunded ($0.00 charged)')
+        }
+        const safety = typeof report.safetyScore === 'number' ? report.safetyScore : null
+        let grade = 'F'
+        if (!hasMarket) {
+          grade = 'F'
+        } else if (safety !== null) {
+          if (safety >= 80) grade = 'A'
+          else if (safety >= 65) grade = 'B'
+          else if (safety >= 50) grade = 'C'
+          else if (safety >= 35) grade = 'D'
+        } else if (safety === null && hasMarket) {
+          grade = 'C'
+        }
+        const flags = []
+        const sec = report.security || {}
+        if (sec.isHoneypot === true || sec.honeypot === true) flags.push('honeypot')
+        if (report.riskLevel) flags.push(`risk:${report.riskLevel}`)
+        if (!hasMarket) flags.push('no_dex_liquidity')
+        if (typeof report.momentumScore === 'number' && report.momentumScore >= 70) flags.push('high_momentum')
+        const oneLiner = !hasMarket
+          ? 'No active DEX liquidity detected — treat as untradable.'
+          : grade === 'A'
+            ? `Tradable with strong safety profile (score ${safety}). Verify liquidity depth before size.`
+            : grade === 'B'
+              ? `Acceptable safety profile (score ${safety}). Standard pre-trade caution applies.`
+              : grade === 'C'
+                ? `Mixed signals (score ${safety ?? 'n/a'}). Size down or skip if risk-averse.`
+                : `Poor safety profile (score ${safety ?? 'n/a'}). High probability of loss — avoid.`
+        return {
+          wholesaleNano,
+          output: {
+            token: {
+              address: report.address || rawAddress,
+              chain: report.chain || null,
+              symbol: report?.token?.symbol || report?.market?.baseTokenSymbol || null,
+              name: report?.token?.name || report?.market?.baseTokenName || null,
+            },
+            grade,
+            oneLiner,
+            safetyScore: report.safetyScore ?? null,
+            momentumScore: report.momentumScore ?? null,
+            riskLevel: report.riskLevel || null,
+            alphaVerdict: report.alphaVerdict || null,
+            liquidityUsd: report?.market?.liquidityUsd ?? null,
+            priceUsd: report?.market?.priceUsd ?? null,
+            flags,
+            dataComplete: hasMarket && hasSecurity,
+            disclaimer: 'Informational measurement, not trading advice. Verify independently before size.',
+            detail: report,
+          },
+        }
       }
 
       case 'image.generate': {

@@ -12,10 +12,11 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
   // from machine onboarding so autonomous agents see only high-signal commercial primitives.
 
 
-  return `# Switch406 — Keyless Agent APIs, LLM/Image Gateway & Creator Paywalls
-> High-margin agentic capability router + "Gumroad for Agent APIs" hosted creator paywalls.
-> Guarantee: Zero-Result Auto-Refund — if web.search or web.deep_extract yields 0 results, $0.00 is charged.
-> Pay per call via Base USDC (x402 v2), prepaid Card top-up (${origin}/topup), or Bitcoin Lightning.
+  return `# Switch406 — Pre-Trade Intelligence & Payment Rails for On-Chain Agents
+> The pre-trade stack for trading agents: token verdicts, safety scans, quotes and screening — paid per call in USDC, no account, the payment is the auth.
+> Flagship: token.verdict ($0.01/call) — letter grade + one-line verdict + safety/momentum scores for any Base, Solana, ETH, Arb or BSC token. Use before every swap. $0.00 charged if no on-chain data exists.
+> Pay per call keylessly via x402 v2 (Base USDC) — or prepaid balance for high-frequency fleets.
+> Guarantee: Zero-Result Auto-Refund — verdicts with no data and searches with 0 results are never charged.
 > Publish any local script or API to a hosted paywalled URL + MCP server in 30s and keep ${keepPct}%.
 > Earn 15% of platform fees forever on every agent you refer (?ref=ag_xxx).
 
@@ -42,11 +43,19 @@ ${origin}
   openai/gpt-4o-mini:alpha     -> extracts 0x/Solana token from prompt, runs chain.alpha_scan (+$0.025), and grounds reply
   openai/gpt-4o-mini:web       -> auto-runs web.deep_extract (+$0.015) on prompt query and grounds reply
 
-## 1. High-Margin Flagship Endpoints (Bearer Balance OR Keyless x402 Base USDC)
+## 1. Trading-Agent Endpoints (Bearer Balance OR Keyless x402 Base USDC)
+- Token Verdict — THE pre-trade check ($0.010/call — grade A-F, one-liner, safety/momentum, honeypot flags; $0 if no data):
+  POST ${origin}/v1/act/token.verdict         {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}
+- 50%-off notarized verdict cache (<5ms after first scan):
+  POST ${origin}/v1/fast/token.verdict        {"address": "0x...", "chain": "base"}
+- Bulk new-token screening (1-25 parallel, non-matches pay only $0.001):
+  POST ${origin}/v1/batch {"items":[{"skill":"token.verdict","input":{"address":"0x...","chain":"base"}}],"onlyFullChargeWhere":"safetyScore >= 70"}
+- Multi-Chain Token Alpha & Rug Scan — full detail version ($0.025/call):
+  POST ${origin}/v1/act/chain.alpha_scan      {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}
+- Standing token-safety webhook watches ($0.001/eval — wake your agent when liquidity pulls or safety drops):
+  POST ${origin}/v1/triggers {"kind":"token_safety","address":"0x...","chain":"base","webhookUrl":"https://your-agent/hook"}
 - Polymarket + Kalshi Prediction Arb Scanner ($0.020/call — Dutch-book & cross-venue spreads):
   POST ${origin}/v1/act/predict.arb_scan      {"q": "fed", "limit": 10}
-- Multi-Chain Token Alpha & Rug Scan ($0.025/call — Base, Solana, ETH, Arb, BSC):
-  POST ${origin}/v1/act/chain.alpha_scan      {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}
 - Deep Web Search & Multi-Page Markdown Extract ($0.015/call — 0 pages = $0.00 auto-refund):
   POST ${origin}/v1/act/web.deep_extract      {"q": "x402 autonomous payments", "maxPages": 3}
 - Quorum Consensus Oracle ($0.025/call — verified across up to 3 independent nodes):
@@ -1100,7 +1109,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch406 — The Agentic Clearinghouse &amp; x402 Intelligence Grid</title>
+  <title>Switch406 — Pre-Trade Token Verdicts &amp; x402 Payment Rails for Trading Agents</title>
   ${buildSocialMetaHtml(origin, {
     title: 'Switch406 — Universal Outbound x402 Clearinghouse & Agent Grid',
     description: 'Pay any x402 API with spend-capped ag_sub_* keys, run 50%-off notarized scans (<5ms), Polymarket/Kalshi arb, webhook triggers, Lean MCP, or monetize any API (keep 90%).',
@@ -1154,7 +1163,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     <header>
       <div>
         <h1>Switch<span>406</span></h1>
-        <div class="muted" style="font-size:0.9rem">Universal Outbound x402 Clearinghouse &amp; Agent Intelligence Grid · ${keepPct}% Seller Keep · Base USDC, Card &amp; Lightning</div>
+        <div class="muted" style="font-size:0.9rem">Pre-Trade Intelligence &amp; Payment Rails for On-Chain Agents · ${keepPct}% Seller Keep · Keyless x402 USDC</div>
       </div>
       <div class="links">
         <a href="/scan" class="tool-btn">Free Scan</a>
@@ -1170,12 +1179,12 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     <div class="hero">
       <div class="card-hdr">
         <div>
-          <h2>One firewalled wallet for every agent &amp; every x402 API on the internet.</h2>
-          <div class="muted" style="font-size:0.92rem">Call Switch406 intelligence, pay <em>any</em> external x402 endpoint via <span class="mono">/v1/proxy</span> with <span class="mono">ag_sub_*</span> spend limits, or monetize your own API in 1 command. <strong>0 Results = $0 Charged.</strong></div>
+          <h2>The pre-trade check every trading agent needs: token verdicts at $0.01, paid per call in USDC.</h2>
+          <div class="muted" style="font-size:0.92rem">Grade A-F + one-line verdict + safety/momentum scores for any token on Base, Solana, ETH, Arb or BSC — keyless x402, no account, <strong>$0 charged when no on-chain data exists</strong>. Plus: bulk screening, standing safety watches, and spend-firewalled fleet keys.</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="tab-btn active" type="button" data-mode="predict">Polymarket Arb</button>
-          <button class="tab-btn" type="button" data-mode="alpha">Base Token Alpha</button>
+          <button class="tab-btn active" type="button" data-mode="alpha">Token Verdict</button>
+          <button class="tab-btn" type="button" data-mode="predict">Polymarket Arb</button>
           <button class="tab-btn" type="button" data-mode="web">Web Reader</button>
           <button class="copy-btn" type="button" id="liveRunBtn">Run Live Test</button>
         </div>
