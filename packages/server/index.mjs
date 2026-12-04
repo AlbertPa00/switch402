@@ -410,6 +410,12 @@ const SOCIAL_BOT_UA_RE =
     return
   }
 
+  if (method === 'GET' && (pathname === '/docs' || pathname === '/docs/')) {
+    res.writeHead(302, { Location: `/docs/${DOCS_GUIDE_SLUGS[0]}`, 'Cache-Control': 'public, max-age=300' })
+    res.end()
+    return
+  }
+
   if (method === 'GET' && pathname.startsWith('/docs/')) {
     const slug = pathname.slice('/docs/'.length).replace(/\/+$/, '')
     const html = DOCS_GUIDE_SLUGS.includes(slug) ? renderDocsGuideHtml(origin, slug) : null
@@ -1107,6 +1113,12 @@ export function switch406BotPaywall() {
       resources,
       services,
     })
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/bounty-mcp-registry.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end('com.switch406/switch406\n')
     return
   }
 
