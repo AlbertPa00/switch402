@@ -277,24 +277,10 @@ const TOOLS = [
   {
     name: 'wallet_status',
     description:
-      'View your Switch406 agent ID, spendable USD balance, Card top-up URL (/topup), $0.50 Earned Quality Bond status, and referral earnings.',
+      'View your Switch406 agent ID, spendable USD balance, x402/Lightning top-up URL (/topup), $0.50 Earned Quality Bond status, and referral earnings.',
     inputSchema: {
       type: 'object',
       properties: {},
-    },
-  },
-  {
-    name: 'topup_card',
-    description:
-      'Generate a Stripe Checkout payment link ($5-$500) to top up your Switch406 balance by credit/debit card or Apple Pay.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        amountUsd: {
-          type: 'number',
-          description: 'USD top-up pack between 5 and 500 (default 20)',
-        },
-      },
     },
   },
   {
@@ -528,35 +514,8 @@ async function executeTool(name, toolArgs = {}) {
     const acct = await resp.json()
     return {
       ...acct,
-      cardTopupUrl: acct.topupUrl || (acct.id ? `${SERVER_URL}/topup?agent=${acct.id}` : `${SERVER_URL}/topup`),
+      topupUrl: acct.topupUrl || (acct.id ? `${SERVER_URL}/topup?agent=${acct.id}` : `${SERVER_URL}/topup`),
     }
-  }
-
-  if (name === 'topup_card') {
-    const key = await ensureApiKey()
-    const resp = await fetch(`${SERVER_URL}/v1/wallet/topup/stripe`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify({ amountUsd: toolArgs.amountUsd ?? 20 }),
-      signal: AbortSignal.timeout(12_000),
-    })
-    const json = await resp.json()
-    if (!resp.ok) {
-      return {
-        ok: false,
-        status: resp.status,
-        error: json.error || `HTTP ${resp.status}`,
-        topupUrl: `${SERVER_URL}/topup`,
-        cryptoAlternatives: {
-          lightning: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
-          x402BaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
-        },
-      }
-    }
-    return json
   }
 
   if (name === 'alpha_scan') {
@@ -775,8 +734,8 @@ async function executeTool(name, toolArgs = {}) {
         status: 402,
         ...body,
         nextSteps: {
-          topupCardPage: body.topupUrl || `${SERVER_URL}/topup`,
-          topupCardTool: 'Call topup_card(amountUsd=20) to get a Stripe Checkout payment URL',
+          topupPage: body.topupUrl || `${SERVER_URL}/topup`,
+          lightningTool: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
           topupLightningInstant:
             'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId) (~100 sats)',
           topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
@@ -812,8 +771,8 @@ async function executeTool(name, toolArgs = {}) {
         status: 402,
         ...json,
         nextSteps: {
-          topupCardPage: json.topupUrl || `${SERVER_URL}/topup`,
-          topupCardTool: 'Call topup_card(amountUsd=20) for instant credit/debit card top-up',
+          topupPage: json.topupUrl || `${SERVER_URL}/topup`,
+          lightningTool: 'Call deposit_lightning(amountUsd=0.10) for instant sats top-up',
           topupLightning: 'Call deposit_lightning(amountUsd=1.0) to get a bolt11 invoice',
           topupBaseUsdc: `POST ${SERVER_URL}/v1/wallet/topup/x402?amountUsd=5.00`,
           earnCreditsFree: `npx switch402 serve --auto-ollama --server ${SERVER_URL}`,

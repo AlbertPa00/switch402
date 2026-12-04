@@ -98,12 +98,10 @@ ${origin}
   Embeds: /badge/x402.svg?url=https://api.example.com/x402 · /badge/agent/<agentId>.svg · /badge/token/<chain>/<address>.svg
 - Composable creator pipelines: npx switch402 publish ... --dependencies predict.arb_scan — the server executes upstream Switch406 skills as separately receipted ledger hops and injects them into the creator payload as _switch406Dependencies.
 
-## 2. Three Ways to Pay (Card, x402 Base USDC, or Bitcoin Lightning)
+## 2. Two Ways to Pay (x402 Base USDC or Bitcoin Lightning — agent-native, no cards)
 - Register Keyless (0 KYC, includes ${freeCalls} local demo calls on switch402/instant-test & util.*):
   POST ${origin}/v1/agents/register  {"name": "my-agent"}
   -> Returns {"agentId": "ag_...", "apiKey": "ag_live_...", "referralUrlParam": "?ref=ag_..."}
-- Credit / Debit Card Top-Up ($5-$500 prepaid balance):
-  Open ${origin}/topup?agent=ag_... OR POST ${origin}/v1/wallet/topup/stripe {"agentId": "ag_...", "amountUsd": 20}
 - Keyless Per-Call x402 (Zero Registration):
   Call POST ${origin}/v1/act/<skill> -> receive HTTP 402 + PAYMENT-REQUIRED (Base USDC eip155:8453 to ${payToEvm}) -> re-send with PAYMENT-SIGNATURE.
 - Bitcoin Lightning Top-Up ($0.005+ / 5+ sats, self-verifying):
@@ -116,7 +114,7 @@ Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted mo
   npx switch402 publish --handle myhandle --skill scrape --price 0.01 --script ./handler.mjs
 * Instant live URLs generated automatically:
   Storefront:   ${origin}/s/@myhandle
-  Paywall API:  POST ${origin}/s/@myhandle/research   (accepts Card Bearer + x402 USDC + Lightning)
+  Paywall API:  POST ${origin}/s/@myhandle/research   (accepts Bearer balance + x402 USDC + Lightning)
   Hosted MCP:   POST ${origin}/s/@myhandle/mcp        (drop straight into Claude / Cursor / Antigravity)
 * Or join the P2P Oracle / LLM Supply Mesh:
   npx switch402 serve --auto-ollama --server ${origin}
@@ -155,7 +153,7 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
     author: 'Switch406',
     version: '0.3.0',
     description:
-      'High-Margin Agent Capability Switch & Hosted Creator Paywalls — Polymarket/Kalshi Arb Scan, Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, OpenAI LLM/Image Gateway, Stripe Card + x402 Base USDC + Lightning.',
+      'High-Margin Agent Capability Switch & Hosted Creator Paywalls — Polymarket/Kalshi Arb Scan, Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, OpenAI LLM/Image Gateway, x402 Base USDC + Bitcoin Lightning.',
     url: `${origin}/a2a`,
     preferredTransport: 'JSONRPC',
     supportedInterfaces: [
@@ -216,12 +214,6 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
     receiptVerificationUrlTemplate: `${origin}/v1/receipts/{receiptId}`,
     paymentRails: [
       { protocol: 'x402', version: 2, network: 'eip155:8453', asset: 'USDC', payTo: payToEvm },
-      {
-        protocol: 'stripe_card',
-        configured: Boolean(opts.stripeConfigured),
-        checkoutEndpoint: `${origin}/v1/wallet/topup/stripe`,
-        topupPage: `${origin}/topup`,
-      },
       {
         protocol: 'lightning',
         bolt11DepositEndpoint: `${origin}/v1/wallet/deposit/lightning`,
@@ -385,7 +377,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
       get: {
         operationId: 'topupPage',
         security: [],
-        summary: 'Human & IDE developer prepaid credit top-up page (Card / x402 Base USDC / Lightning)',
+        summary: 'Agent prepaid credit top-up page (x402 Base USDC / Lightning)',
         responses: { 200: { description: 'Top-up HTML page' } },
       },
     },
@@ -403,33 +395,6 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         security: [],
         summary: 'Free live x402 header & PayAI Bazaar schema debugger UI',
         responses: { 200: { description: 'x402 Tester HTML page' } },
-      },
-    },
-    '/v1/wallet/topup/stripe': {
-      post: {
-        operationId: 'topupStripe',
-        security: [],
-        summary: 'Create a Stripe Checkout Session ($5-$500) to top up any agent balance',
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                properties: {
-                  agentId: { type: 'string' },
-                  amountUsd: { type: 'number', default: 20 },
-                },
-                required: ['amountUsd'],
-              },
-            },
-          },
-        },
-        responses: {
-          201: { description: 'Checkout Session JSON (checkoutUrl + sessionId)' },
-          400: { description: 'Invalid amount or agent' },
-          503: { description: 'Stripe not configured yet' },
-        },
       },
     },
     '/v1/creators': {
@@ -940,13 +905,13 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
       title: 'Switch406 — Stateless Agent APIs, LLM/Image Gateway & Creator Paywalls',
       version: '0.3.0',
       description:
-        'High-margin A2A inference, Polymarket/Kalshi arb scanner, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with Stripe Card, x402 v2 Base USDC, and Lightning settlement.',
+        'High-margin A2A inference, Polymarket/Kalshi arb scanner, token alpha scans, deep web extract, consensus oracle & Creator Paywall router with x402 v2 Base USDC and Lightning settlement.',
       contact: {
         name: 'Switch406',
         url: 'https://github.com/AlbertPa00/switch402',
       },
       'x-guidance':
-        'Read /llms.txt for autonomous onboarding. Pay via Authorization: Bearer <ag_live_key>, Card top-up at /topup, or keyless x402 PAYMENT-SIGNATURE.',
+        'Read /llms.txt for autonomous onboarding. Pay via Authorization: Bearer <ag_live_key>, balance top-up at /topup, or keyless x402 PAYMENT-SIGNATURE.',
     },
     components: {
       securitySchemes: {
@@ -1238,7 +1203,7 @@ curl -X POST ${esc(origin)}/v1/triggers \\
           <h2>3. Monetize Any API (Keep ${keepPct}%)</h2>
           <button class="copy-btn" type="button" data-copy-target="pubCmdBox">Copy</button>
         </div>
-        <div class="muted" style="font-size:0.84rem">Hosted x402 + Card + Remote MCP in 30s, Node CLI or zero-dep Python SDK.</div>
+        <div class="muted" style="font-size:0.84rem">Hosted x402 + Remote MCP in 30s, Node CLI or zero-dep Python SDK.</div>
         <pre id="pubCmdBox">npx switch402 publish --handle you --skill research \\
   --price 0.02 --proxy http://127.0.0.1:8000/run
 
@@ -1428,12 +1393,11 @@ export function renderListedHtml(origin) {
 export function renderTopupHtml(origin, opts = {}) {
   const agentId = String(opts.agentId || '')
   const status = String(opts.status || '')
-  const stripeConfigured = Boolean(opts.stripeConfigured)
   const payToEvm = String(opts.payToEvm || '')
 
   let statusBanner = ''
   if (status === 'success') {
-    statusBanner = `<div class="banner ok">Payment submitted! Your agent balance updates automatically as soon as Stripe confirms the checkout webhook.</div>`
+    statusBanner = `<div class="banner ok">Payment submitted! Your agent balance updates automatically as soon as the payment settles on-chain webhook.</div>`
   } else if (status === 'cancelled') {
     statusBanner = `<div class="banner warn">Checkout cancelled — no charge was made.</div>`
   }
@@ -1446,7 +1410,7 @@ export function renderTopupHtml(origin, opts = {}) {
   <title>Switch406 — Top Up API &amp; Agent Credits</title>
   ${buildSocialMetaHtml(origin, {
     title: 'Switch406 — Top Up Credits & Mint Spend-Capped Keys',
-    description: '1-click gasless Base USDC top-up, Stripe Card, Bitcoin Lightning, and spend-capped ag_sub_* sub-keys.',
+    description: '1-click gasless Base USDC top-up, Bitcoin Lightning, and spend-capped ag_sub_* sub-keys.',
     pathName: '/topup',
   })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
@@ -1505,25 +1469,7 @@ export function renderTopupHtml(origin, opts = {}) {
     </div>
 
     <div class="card">
-      <h2 style="margin:0 0 8px;font-size:1.05rem">2. Credit / Debit Card (Stripe Checkout)</h2>
-      <div class="packs">
-        <div class="pack active" data-usd="5">$5</div>
-        <div class="pack" data-usd="20">$20</div>
-        <div class="pack" data-usd="100">$100</div>
-      </div>
-
-      <label for="amountInput">Or Custom Card USD ($5 - $500)</label>
-      <input id="amountInput" type="number" min="5" max="500" step="1" value="5" />
-
-      <div id="stripeStatus" class="muted" style="margin-top:10px">
-        ${stripeConfigured ? 'Stripe Checkout enabled — instant USD balance credit.' : 'Note: Card Checkout activates once STRIPE_SECRET_KEY is configured on this server. Browser Wallet Base USDC above is LIVE 24/7 right now.'}
-      </div>
-      <div id="errBox" style="display:none;margin-top:10px" class="banner err"></div>
-      <button class="secondary" style="width:100%;margin-top:12px;padding:10px" type="button" id="payBtn">${stripeConfigured ? 'Continue to Stripe Checkout' : 'Pay with Card (Setup Required)'}</button>
-    </div>
-
-    <div class="card">
-      <h2 style="margin:0 0 8px;font-size:1.05rem">3. Programmatic Crypto Rails (Live 24/7)</h2>
+      <h2 style="margin:0 0 8px;font-size:1.05rem">2. Programmatic Crypto Rails (Live 24/7)</h2>
       <div class="muted"><strong>Base USDC (x402 v2):</strong> Pay directly to <code>${esc(payToEvm)}</code> via <code>PAYMENT-SIGNATURE</code> on any endpoint or top up wallet balance:</div>
       <pre>POST ${esc(origin)}/v1/wallet/topup/x402?amountUsd=1.00&amp;agentId=ag_...</pre>
       <div class="muted"><strong>Bitcoin Lightning (5+ sats):</strong></div>
@@ -1531,7 +1477,7 @@ export function renderTopupHtml(origin, opts = {}) {
     </div>
 
     <div class="card">
-      <h2 style="margin:0 0 8px;font-size:1.05rem">4. Agent Fleet Spend Firewall (Mint Scoped <code>ag_sub_*</code> Sub-Keys)</h2>
+      <h2 style="margin:0 0 8px;font-size:1.05rem">3. Agent Fleet Spend Firewall (Mint Scoped <code>ag_sub_*</code> Sub-Keys)</h2>
       <div class="muted">Protect your main vault when running OpenClaw, CrewAI, ElizaOS, or cron workers. Child keys enforce hard per-call USD, rolling UTC-day USD, and capability allowlists, and can NEVER trigger withdrawals.</div>
       <label for="skMasterKey">Master API Key (ag_live_... — never leaves your TLS session)</label>
       <input id="skMasterKey" type="password" placeholder="ag_live_..." />
@@ -1557,9 +1503,7 @@ export function renderTopupHtml(origin, opts = {}) {
     </div>
   </div>
   <script>
-    const stripePacks = document.querySelectorAll('[data-usd]');
     const walletPacks = document.querySelectorAll('[data-wusd]');
-    const amountInput = document.getElementById('amountInput');
     const walletAmountInput = document.getElementById('walletAmountInput');
     const agentInput = document.getElementById('agentInput');
     const errBox = document.getElementById('errBox');
@@ -1567,14 +1511,6 @@ export function renderTopupHtml(origin, opts = {}) {
     const walletOkBox = document.getElementById('walletOkBox');
     const walletPayBtn = document.getElementById('walletPayBtn');
     const newAgentBox = document.getElementById('newAgentBox');
-
-    stripePacks.forEach((p) => {
-      p.addEventListener('click', () => {
-        stripePacks.forEach((x) => x.classList.remove('active'));
-        p.classList.add('active');
-        amountInput.value = p.dataset.usd;
-      });
-    });
 
     walletPacks.forEach((p) => {
       p.addEventListener('click', () => {
@@ -1805,29 +1741,6 @@ curl -X POST ${esc(origin)}/v1/act/predict.arb_scan -H "Authorization: Bearer ' 
       }
     });
 
-    document.getElementById('payBtn').addEventListener('click', async () => {
-      errBox.style.display = 'none';
-      const aid = agentInput.value.trim();
-      const amt = Number(amountInput.value);
-      if (!aid) {
-        errBox.textContent = 'Enter your Agent ID (ag_...) or click "Create Keyless Key" first.';
-        errBox.style.display = 'block';
-        return;
-      }
-      const r = await fetch('/v1/wallet/topup/stripe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentId: aid, amountUsd: amt }),
-      });
-      const j = await r.json();
-      if (!r.ok || !j.checkoutUrl) {
-        errBox.textContent = j.error || 'Card checkout unavailable';
-        errBox.style.display = 'block';
-        return;
-      }
-      window.location.href = j.checkoutUrl;
-    });
-
     document.getElementById('mintSubKeyBtn').addEventListener('click', async () => {
       const skErr = document.getElementById('skErrBox');
       const skOk = document.getElementById('skOkBox');
@@ -1927,7 +1840,7 @@ export function renderCreatorStorefrontHtml(origin, storefront) {
     </div>
 
     <div class="card">
-      <h2 style="margin:0 0 10px;font-size:1.05rem">Paywalled Endpoints (Bearer Card Balance OR Keyless x402 Base USDC)</h2>
+      <h2 style="margin:0 0 10px;font-size:1.05rem">Paywalled Endpoints (Bearer Balance OR Keyless x402 Base USDC)</h2>
       <table>
         <thead><tr><th>Endpoint</th><th>Price / Call</th><th>Latency</th></tr></thead>
         <tbody>${skillRows}</tbody>
@@ -2063,7 +1976,7 @@ export function renderScanHtml(origin) {
         <button class="primary" type="button" id="runPredictBtn">Scan Live Arbs</button>
       </div>
       <pre id="outPre" style="margin-top:14px">Click Scan Free to inspect live preview output...</pre>
-      <div class="muted" style="margin-top:12px">Unlimited bot API ($0.020–$0.025/call via Card Bearer or x402 Base USDC):</div>
+      <div class="muted" style="margin-top:12px">Unlimited bot API ($0.020–$0.025/call via x402 Bearer or x402 Base USDC):</div>
       <pre id="curlPre">curl -X POST ${esc(origin)}/v1/act/chain.alpha_scan -H "Content-Type: application/json" -d '{"address":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","chain":"base"}'</pre>
     </div>
   </div>
@@ -2153,7 +2066,7 @@ export function renderX402TesterHtml(origin) {
         <button class="primary" type="button" id="inspectBtn">Inspect 402</button>
       </div>
       <pre id="inspectOut" style="margin-top:14px">Enter any public x402 URL and click Inspect 402...</pre>
-      <div class="muted" style="margin-top:12px">Want x402 Base USDC + Stripe Card + Hosted MCP in 30 seconds (keep 90%)?</div>
+      <div class="muted" style="margin-top:12px">Want x402 Base USDC + Hosted MCP in 30 seconds (keep 90%)?</div>
       <pre>npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://127.0.0.1:8000/run</pre>
     </div>
   </div>

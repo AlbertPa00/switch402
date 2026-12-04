@@ -21,7 +21,7 @@ primary_region = "iad"
   SANDBOX_FREE_CALLS = "5"
   MAX_SANDBOX_PER_IP_DAY = "25"
   MAX_REG_PER_IP_HOUR = "60"
-  MAX_STRIPE_PER_IP_HOUR = "100"
+  PAY_TO_SOLANA = "5dVpG6wupEZDLRfYpcTnoSUuumxGoZQLs5nKhSkjLwm"
 
 [mounts]
   source = "switch402_data"

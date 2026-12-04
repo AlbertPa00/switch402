@@ -110,9 +110,6 @@ export function createSwitchServer(opts = {}) {
     coinosApiUrl: opts.coinosApiUrl ?? process.env.COINOS_API_URL,
     coinosApiToken: opts.coinosApiToken ?? process.env.COINOS_API_TOKEN,
     webhookSecret: opts.webhookSecret ?? process.env.COINOS_WEBHOOK_SECRET ?? '',
-    stripeSecretKey: opts.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '',
-    stripeWebhookSecret: opts.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET ?? '',
-    stripeApiUrl: opts.stripeApiUrl ?? process.env.STRIPE_API_URL,
     maxHourlyWithdrawNano: usdToNano(
       String(opts.maxHourlyWithdrawUsd ?? process.env.MAX_HOURLY_WITHDRAW_USD ?? '100.00')
     ),
@@ -168,11 +165,6 @@ export function createSwitchServer(opts = {}) {
   const maxSandboxCallsPerIpPerDay = Number(
     opts.maxSandboxCallsPerIpPerDay ?? process.env.MAX_SANDBOX_PER_IP_DAY ?? 25
   )
-  /** @type {Map<string, number[]>} clientIp -> stripe session creation timestamps in last hour */
-  const stripeRateLimits = new Map()
-  const maxStripeCheckoutsPerIpPerHour = Number(
-    opts.maxStripeCheckoutsPerIpPerHour ?? process.env.MAX_STRIPE_PER_IP_HOUR ?? 100
-  )
   /** @type {Map<string, number[]>} clientIp -> public funnel requests in last hour */
   const publicFunnelLimits = new Map()
   /** @type {Map<string, number[]>} clientIp -> free /r/* and /q/* prefix timestamps in last 24h */
@@ -195,8 +187,6 @@ export function createSwitchServer(opts = {}) {
       maxRegistrationsPerIpPerHour,
       sandboxIpUsage,
       maxSandboxCallsPerIpPerDay,
-      stripeRateLimits,
-      maxStripeCheckoutsPerIpPerHour,
       publicFunnelLimits,
       prefixFreeIpUsage,
       maxFreePrefixCallsPerIpPerDay,
@@ -275,8 +265,6 @@ async function handleHttpRequest(req, res, ctx) {
     regRateLimits,
     maxRegistrationsPerIpPerHour,
     maxSandboxCallsPerIpPerDay,
-    stripeRateLimits,
-    maxStripeCheckoutsPerIpPerHour,
   } = ctx
   const origin = payments.publicOrigin
   const url = new URL(req.url || '/', origin)
@@ -974,7 +962,7 @@ export function switch406BotPaywall() {
         decodedPaymentRequired: decoded,
         parseError,
         bodyPreview: bodyJson || rawBody.slice(0, 600),
-        monetizeHint: `Want Switch406 to host your x402 + Stripe Card + MCP paywall automatically (keep 90%)? Run: npx switch402 publish --handle you --skill api --price 0.02 --proxy ${parsed.href}`,
+        monetizeHint: `Want Switch406 to host your x402 + MCP paywall automatically (keep 90%)? Run: npx switch402 publish --handle you --skill api --price 0.02 --proxy ${parsed.href}`,
       })
     } catch (err) {
       sendJson(res, 400, { error: err.message })
@@ -1022,7 +1010,6 @@ export function switch406BotPaywall() {
         earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
         defaultSandboxCalls: ledger.defaultSandboxCalls,
         maxSandboxCallsPerIpPerDay,
-        stripeConfigured: payments.isStripeConfigured(),
       })
     )
     return
@@ -1277,7 +1264,6 @@ export function switch406BotPaywall() {
     sendJson(res, 200, {
       ...ledger.serializeAccount(agent.id),
       topupUrl: `${origin}/topup?agent=${agent.id}`,
-      cardTopupAvailable: payments.isStripeConfigured(),
     })
     return
   }
@@ -1399,58 +1385,10 @@ export function switch406BotPaywall() {
     const html = renderTopupHtml(origin, {
       agentId: url.searchParams.get('agent') || '',
       status: url.searchParams.get('status') || '',
-      stripeConfigured: payments.isStripeConfigured(),
       payToEvm: payments.payToEvm,
     })
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(html)
-    return
-  }
-
-  if (method === 'POST' && pathname === '/v1/wallet/topup/stripe') {
-    const now = Date.now()
-    const recent = (stripeRateLimits.get(clientIp) || []).filter((ts) => now - ts < 3_600_000)
-    if (recent.length >= (maxStripeCheckoutsPerIpPerHour || 100)) {
-      sendJson(res, 429, { error: 'Too many checkout requests from this IP (try again later)' })
-      return
-    }
-    recent.push(now)
-    stripeRateLimits.set(clientIp, recent)
-
-    const body = await readJsonBody(req)
-    const bearerAgent = authenticateBearer(req, ledger)
-    let targetAgentId = bearerAgent ? bearerAgent.id : String(body.agentId || '').trim()
-    if (!bearerAgent) {
-      if (!/^ag_[0-9a-f]{12}$/.test(targetAgentId)) {
-        sendJson(res, 400, { error: 'Valid agentId (ag_...) or Authorization Bearer key is required' })
-        return
-      }
-    }
-    try {
-      const session = await payments.createStripeCheckoutSession({
-        agentId: targetAgentId,
-        amountUsd: body.amountUsd ?? 20,
-        successUrl: body.successUrl || null,
-        cancelUrl: body.cancelUrl || null,
-      })
-      sendJson(res, 201, session)
-    } catch (err) {
-      sendJson(res, err.statusCode || 400, { error: err.message })
-    }
-    return
-  }
-
-  if (method === 'POST' && pathname === '/v1/webhooks/stripe') {
-    const rawBuf = await readRawBody(req)
-    try {
-      const result = payments.handleStripeWebhook({
-        rawBody: rawBuf,
-        signatureHeader: String(req.headers['stripe-signature'] || ''),
-      })
-      sendJson(res, 200, result)
-    } catch (err) {
-      sendJson(res, err.statusCode || 401, { error: err.message })
-    }
     return
   }
 
@@ -3643,8 +3581,7 @@ async function resolveBuyerAndReserve({
         spendableUsd: nanoToUsd(agent.spendableNano),
         requiredReserveUsd: nanoToUsd(reserveNano),
         topupUrl,
-        cardTopupAvailable: payments.isStripeConfigured(),
-      },
+        },
       challenge.headers
     )
     return null
@@ -3689,7 +3626,6 @@ async function resolveBuyerAndReserve({
     {
       ...challenge.body,
       topupUrl,
-      cardTopupAvailable: payments.isStripeConfigured(),
     },
     challenge.headers
   )
@@ -4160,17 +4096,6 @@ async function handleRemoteMcp(req, res, ctx) {
       },
     },
     {
-      name: 'topup_card',
-      description: 'Generate a Stripe Checkout link ($5-$500) to fund your Switch402 agent balance with a credit/debit card.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          amountUsd: { type: 'number', description: 'USD top-up pack ($5-$500, default 20)' },
-          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
-        },
-      },
-    },
-    {
       name: 'deposit_lightning',
       description: 'Create a Bitcoin Lightning (bolt11) invoice ($0.005+ / ~5+ sats) to top up your Switch402 agent balance.',
       inputSchema: {
@@ -4532,8 +4457,7 @@ async function handleRemoteMcp(req, res, ctx) {
       })
 
     const topupHints = (targetAgent) => ({
-      cardCheckoutPage: targetAgent ? `${origin}/topup?agent=${targetAgent.id}` : `${origin}/topup`,
-      cardTool: 'Call topup_card(amountUsd=20) or POST /v1/wallet/topup/stripe',
+      topupPage: targetAgent ? `${origin}/topup?agent=${targetAgent.id}` : `${origin}/topup`,
       lightningInstant: 'Call deposit_lightning(amountUsd=0.10) then verify_lightning_deposit(invoiceId)',
       x402BaseUsdc: `POST ${origin}/v1/wallet/topup/x402?amountUsd=5.00`,
       earnFree: `npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://localhost:3000`,
@@ -4625,7 +4549,7 @@ async function handleRemoteMcp(req, res, ctx) {
           ...reg,
           topupUrl: `${origin}/topup?agent=${reg.agentId}`,
           usageHint:
-            'Pass apiKey in act/alpha_scan/deep_extract/quorum_verify/topup_card, or open topupUrl to add $5+ via Card!',
+            'Pass apiKey in act/alpha_scan/deep_extract/quorum_verify, or open topupUrl to add credit via x402/Lightning!',
         })
       }
 
@@ -4769,32 +4693,7 @@ async function handleRemoteMcp(req, res, ctx) {
         return okResult({
           ...ledger.serializeAccount(agent.id),
           topupUrl: `${origin}/topup?agent=${agent.id}`,
-          cardTopupAvailable: payments.isStripeConfigured(),
-        })
-      }
-
-      if (toolName === 'topup_card') {
-        if (!agent) {
-          return okResult({
-            error: 'Authentication required',
-            topupUrl: `${origin}/topup`,
-            hint: 'Call register_agent first and pass apiKey, or open topupUrl directly in your browser.',
-          })
-        }
-        try {
-          const checkout = await payments.createStripeCheckoutSession({
-            agentId: agent.id,
-            amountUsd: toolArgs.amountUsd ?? 20,
-          })
-          return okResult(checkout)
-        } catch (err) {
-          return okResult({
-            ok: false,
-            status: err.statusCode || 400,
-            error: err.message,
-            topupOptions: topupHints(agent),
-          })
-        }
+            })
       }
 
       if (toolName === 'deposit_lightning') {

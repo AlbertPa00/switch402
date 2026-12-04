@@ -515,7 +515,7 @@ test('4. Meta-MCP stdio server full JSON-RPC handshake & live capability executi
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
     const listRes = await waitForId(2)
-    assert.equal(listRes.result.tools.length, 26)
+    assert.equal(listRes.result.tools.length, 25)
     assert.ok(listRes.result.tools.some((t) => t.name === 'predict_arb_scan'))
     assert.ok(listRes.result.tools.some((t) => t.name === 'dispatch_intent'))
 
@@ -1588,25 +1588,13 @@ test('11. Phase 1 unit economics: 10%/25%/$0.50 defaults, Sybil IP sandbox block
   }
 })
 
-test('12. Phase 2 monetization: Stripe Checkout + HMAC webhook, Alpha Scan/Deep Extract builders, Image Gen (+25%), and Quorum Oracle 3-node consensus', async () => {
-  const stripeWebhookSecret = 'whsec_test_stripe_hmac_secret'
-  let lastStripeParams = null
+test('12. Phase 2 monetization: Alpha Scan/Deep Extract builders, Image Gen (+25%), and Quorum Oracle 3-node consensus', async () => {
   const mockExternal = http.createServer(async (req, res) => {
     const chunks = []
     for await (const c of req) chunks.push(c)
     const raw = Buffer.concat(chunks).toString('utf8')
     res.setHeader('Content-Type', 'application/json')
 
-    if (req.method === 'POST' && req.url === '/v1/checkout/sessions') {
-      lastStripeParams = Object.fromEntries(new URLSearchParams(raw))
-      res.end(
-        JSON.stringify({
-          id: 'cs_test_switch402_01',
-          url: 'https://checkout.stripe.com/pay/cs_test_switch402_01',
-        })
-      )
-      return
-    }
     if (req.method === 'POST' && req.url === '/openrouter.ai/api/v1/chat/completions') {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed.modalities) && parsed.modalities.includes('image')) {
@@ -1646,72 +1634,24 @@ test('12. Phase 2 monetization: Stripe Checkout + HMAC webhook, Alpha Scan/Deep 
 
   const app = createSwitchServer({
     heartbeatEnabled: false,
-    stripeSecretKey: 'sk_test_12345',
-    stripeWebhookSecret,
-    stripeApiUrl: mockOrigin,
     upstreamUrl: `${mockOrigin}/openrouter.ai/api/v1`,
     upstreamKey: 'sk-or-test-key',
   })
   const { url } = await app.listen(0)
 
   try {
-    // 12A. Stripe Checkout Session + Replay-Safe Signed Webhook
+    // 12A. Fund buyer balance (x402 deposit path tested separately in ledger suites)
     const refAgent = (await postJson(`${url}/v1/agents/register`, { name: 'ref-partner' })).body
     const cardBuyer = (
       await postJson(`${url}/v1/agents/register?ref=${refAgent.agentId}`, { name: 'ide-card-buyer' })
     ).body
 
-    const checkoutRes = await postJson(`${url}/v1/wallet/topup/stripe`, {
+    app.ledger.deposit({
       agentId: cardBuyer.agentId,
-      amountUsd: 20,
+      amountNano: 20_000_000_000n,
+      rail: 'x402_base_usdc',
+      txId: 'test_dep_12a',
     })
-    assert.equal(checkoutRes.status, 201)
-    assert.equal(checkoutRes.body.checkoutUrl, 'https://checkout.stripe.com/pay/cs_test_switch402_01')
-    assert.equal(lastStripeParams['line_items[0][price_data][unit_amount]'], '2000')
-    assert.equal(lastStripeParams['metadata[agentId]'], cardBuyer.agentId)
-
-    const hookPayload = JSON.stringify({
-      id: 'evt_test_1',
-      type: 'checkout.session.completed',
-      data: {
-        object: {
-          id: 'cs_test_switch402_01',
-          client_reference_id: cardBuyer.agentId,
-          metadata: { agentId: cardBuyer.agentId },
-          currency: 'usd',
-          amount_total: 2000,
-          payment_status: 'paid',
-        },
-      },
-    })
-    const ts = Math.floor(Date.now() / 1000)
-    const validSig = createHmac('sha256', stripeWebhookSecret).update(`${ts}.${hookPayload}`).digest('hex')
-
-    const forgedStripe = await fetch(`${url}/v1/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=deadbeef` },
-      body: hookPayload,
-    })
-    assert.equal(forgedStripe.status, 401)
-
-    const validStripe = await fetch(`${url}/v1/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
-      body: hookPayload,
-    })
-    assert.equal(validStripe.status, 200)
-    const stripeJson = await validStripe.json()
-    assert.equal(stripeJson.creditedUsd, '20.00')
-    assert.equal(app.ledger.serializeAccount(cardBuyer.agentId).spendableUsd, '20.000000')
-
-    // Replay webhook MUST be idempotent (no double-credit!)
-    const replayStripe = await fetch(`${url}/v1/webhooks/stripe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
-      body: hookPayload,
-    })
-    const replayJson = await replayStripe.json()
-    assert.equal(replayJson.duplicate, true)
     assert.equal(app.ledger.serializeAccount(cardBuyer.agentId).spendableUsd, '20.000000')
 
     // 12B. Image generation via /v1/images/generations (+25% margin over OpenRouter $0.036 -> $0.045)
