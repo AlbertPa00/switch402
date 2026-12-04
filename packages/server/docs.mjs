@@ -145,10 +145,43 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
   const freeCalls = opts.defaultSandboxCalls ?? 2
   return {
     schemaVersion: '1.0',
+    protocolVersion: '1.0',
     name: 'Switch406',
+    author: 'Switch406',
+    version: '0.3.0',
     description:
       'High-Margin Agent Capability Switch & Hosted Creator Paywalls — Polymarket/Kalshi Arb Scan, Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, OpenAI LLM/Image Gateway, Stripe Card + x402 Base USDC + Lightning.',
     url: origin,
+    provider: { organization: 'Switch406', url: origin },
+    capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+    defaultInputModes: ['application/json', 'text/plain'],
+    defaultOutputModes: ['application/json'],
+    skills: [
+      {
+        id: 'predict-arb-scan',
+        name: 'Prediction market arbitrage scan',
+        description: 'Scan Polymarket and Kalshi for Dutch-book, cross-venue, and market-maker spread opportunities.',
+        tags: ['prediction-markets', 'arbitrage', 'finance'],
+      },
+      {
+        id: 'chain-alpha-scan',
+        name: 'Multi-chain token alpha scan',
+        description: 'Token safety, DEX velocity, liquidity, and rug-risk intelligence across major EVM chains and Solana.',
+        tags: ['crypto', 'token-analysis', 'risk'],
+      },
+      {
+        id: 'web-deep-extract',
+        name: 'Deep web extraction',
+        description: 'Search and extract clean Markdown evidence from public web sources.',
+        tags: ['web-search', 'extraction', 'research'],
+      },
+      {
+        id: 'oracle-quorum-verify',
+        name: 'Quorum oracle verification',
+        description: 'Verify claims through Byzantine quorum consensus with signed receipts.',
+        tags: ['verification', 'oracle', 'consensus'],
+      },
+    ],
     documentationUrl: `${origin}/llms.txt`,
     openapiUrl: `${origin}/openapi.json`,
     mcpHttpUrl: `${origin}/mcp`,
