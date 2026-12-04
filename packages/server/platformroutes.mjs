@@ -115,6 +115,65 @@ export async function executeOutboundX402Proxy({ req, ctx, agent, origin, target
   }
 
   const startedAt = Date.now()
+  const originParsed = new URL(origin)
+  const isSameOrigin =
+    parsedUrl.origin === originParsed.origin &&
+    parsedUrl.pathname !== '/v1/proxy' &&
+    !parsedUrl.pathname.startsWith('/x402/')
+
+  if (isSameOrigin) {
+    const rawAuth = req?.headers?.authorization ? String(req.headers.authorization) : ''
+    let selfResp
+    try {
+      selfResp = await fetch(parsedUrl.href, {
+        method: upperMethod,
+        headers: {
+          ...outboundHeaders,
+          'X-Max-Price-Usd': String(ceilingUsd),
+          ...(rawAuth ? { Authorization: rawAuth } : {}),
+        },
+        ...(outboundBody !== undefined ? { body: outboundBody } : {}),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      })
+    } catch (err) {
+      return { status: 502, body: { error: `Same-origin proxy forward failed: ${err.message}` } }
+    }
+    const selfData = await readLimitedResponse(selfResp)
+    if (selfResp.status < 200 || selfResp.status >= 300) {
+      return {
+        status: selfResp.status,
+        body: selfData.json ?? { error: selfData.text || `HTTP ${selfResp.status}` },
+      }
+    }
+    const latencyMs = Date.now() - startedAt
+    const outPayload = selfData.json ?? selfData.text
+    const costUsd = selfResp.headers.get('x-switch402-cost-usd') || selfData.json?.costUsd || '0.000000'
+    const receiptId = selfResp.headers.get('x-switch402-receipt') || selfData.json?.receiptId || null
+    const receiptUrl = selfResp.headers.get('x-switch402-receipt-url') || selfData.json?.receiptUrl || null
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        mode: 'proxy_internal_settled',
+        targetUrl: parsedUrl.href,
+        upstreamStatus: selfResp.status,
+        receiptId,
+        receiptUrl,
+        costUsd,
+        upstreamPaidUsd: costUsd,
+        clearingFeeUsd: '0.000000',
+        latencyMs,
+        output: outPayload,
+      },
+      headers: {
+        ...(receiptId ? { 'X-Switch402-Receipt': receiptId } : {}),
+        ...(receiptUrl ? { 'X-Switch402-Receipt-Url': receiptUrl } : {}),
+        'X-Switch402-Cost-Usd': costUsd,
+      },
+    }
+  }
+
   let upstreamResp
   try {
     upstreamResp = await fetch(parsedUrl.href, {
@@ -237,8 +296,17 @@ export async function executeOutboundX402Proxy({ req, ctx, agent, origin, target
       return {
         status: 503,
         body: {
-          error: 'Outbound x402 hot-signer is not configured on this node yet (PROXY_SIGNER_EVM_KEY unset)',
-          upstreamPriceUsd: nanoToUsd(upstreamNano, 6),
+          error: 'External outbound hot-wallet signer is in standby on this node; returning verified x402 pre-flight quote ($0 charged)',
+          code: 'outbound_signer_standby',
+          chargedUsd: '0.000000',
+          quote: {
+            targetUrl: parsedUrl.href,
+            network: reqItem.network,
+            payTo: reqItem.payTo,
+            upstreamPriceUsd: nanoToUsd(upstreamNano, 6),
+            clearingFeeUsd: nanoToUsd(clearingFeeNano, 6),
+            totalBuyerUsd: nanoToUsd(totalBuyerNano, 6),
+          },
         },
       }
     }

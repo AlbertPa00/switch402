@@ -11,18 +11,30 @@ function esc(str) {
 }
 
 function seoHead({ title, desc, canonical, extra = '' }) {
+  let originUrl = 'https://switch406.com'
+  try {
+    originUrl = new URL(canonical).origin
+  } catch {
+    originUrl = 'https://switch406.com'
+  }
+  const ogImg = `${originUrl}/og.png`
   return `<meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${esc(title)}</title>
   <meta name="description" content="${esc(desc)}" />
   <link rel="canonical" href="${esc(canonical)}" />
   <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Switch406" />
   <meta property="og:title" content="${esc(title)}" />
   <meta property="og:description" content="${esc(desc)}" />
   <meta property="og:url" content="${esc(canonical)}" />
-  <meta name="twitter:card" content="summary" />
+  <meta property="og:image" content="${esc(ogImg)}" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${esc(title)}" />
   <meta name="twitter:description" content="${esc(desc)}" />
+  <meta name="twitter:image" content="${esc(ogImg)}" />
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   ${extra}`
 }

@@ -6,6 +6,7 @@ import { NOTARIZED_CACHE_SKILLS, NotarizedOutputCache, cacheableSkillConfig, par
 import { AgentKvStore } from './kv.mjs'
 import { WatchtowerService } from './watchtower.mjs'
 import { executeOutboundX402Proxy, handlePlatformRoutes, signKvPayload } from './platformroutes.mjs'
+import { renderSwitch406OgPng } from './og.mjs'
 import {
   HouseUpstream,
   assertSafePublicUrl,
@@ -291,13 +292,29 @@ async function handleHttpRequest(req, res, ctx) {
     return
   }
 
+const SOCIAL_BOT_UA_RE =
+  /Twitterbot|Discordbot|Slackbot|TelegramBot|facebookexternalhit|LinkedInBot|WhatsApp|Redditbot|Cardyb|Iframely|Mastodon|SkypeUriPreview|Pinterest/i
+
   // 1. Discovery, Telemetry & Dashboard Routes
+  if (method === 'GET' && pathname === '/og.png') {
+    const png = renderSwitch406OgPng()
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Length': String(png.length),
+      'Cache-Control': 'public, max-age=86400',
+    })
+    res.end(png)
+    return
+  }
+
   if (method === 'GET' && pathname === '/') {
     const market = router.getMarketSnapshot(origin)
     const summary = ledger.summary()
     const commonsSnap = commons.getCommonsSnapshot()
     const accept = String(req.headers.accept || '')
-    if (accept.includes('text/html')) {
+    const ua = String(req.headers['user-agent'] || '')
+    const wantsSocialHtml = !accept.includes('application/json') && SOCIAL_BOT_UA_RE.test(ua)
+    if (accept.includes('text/html') || wantsSocialHtml) {
       const html = renderDashboardHtml(origin, market, summary, ledger.recentReceipts, {
         platformFeeBps: ledger.platformFeeBps,
         commons: commonsSnap,
@@ -420,6 +437,8 @@ Allow: /arb
 Allow: /token/
 Allow: /docs/
 Allow: /s/
+Allow: /og.png
+Allow: /badge/
 Disallow: /v1/
 Disallow: /ws/
 

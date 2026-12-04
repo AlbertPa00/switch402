@@ -967,6 +967,37 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
   }
 }
 
+function buildSocialMetaHtml(origin, { title, description, pathName = '/', includeJsonLd = false }) {
+  const canonical = `${origin}${pathName}`
+  const ogImg = `${origin}/og.png`
+  const jsonLd = includeJsonLd
+    ? `\n  <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'Switch406',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'Web, Node.js, Python, MCP',
+        url: origin,
+        description,
+        offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+      })}</script>`
+    : ''
+  return `<meta name="description" content="${esc(description)}" />
+  <link rel="canonical" href="${esc(canonical)}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Switch406" />
+  <meta property="og:title" content="${esc(title)}" />
+  <meta property="og:description" content="${esc(description)}" />
+  <meta property="og:url" content="${esc(canonical)}" />
+  <meta property="og:image" content="${esc(ogImg)}" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${esc(title)}" />
+  <meta name="twitter:description" content="${esc(description)}" />
+  <meta name="twitter:image" content="${esc(ogImg)}" />${jsonLd}`
+}
+
 export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipts, opts = {}) {
   const feeBps = opts.platformFeeBps ?? 1000
   const keepPct = ((10_000 - feeBps) / 100).toFixed(feeBps % 100 === 0 ? 0 : 2)
@@ -1078,6 +1109,12 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Switch406 — The Agentic Clearinghouse &amp; x402 Intelligence Grid</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 — Universal Outbound x402 Clearinghouse & Agent Grid',
+    description: 'Pay any x402 API with spend-capped ag_sub_* keys, run 50%-off notarized scans (<5ms), Polymarket/Kalshi arb, webhook triggers, Lean MCP, or monetize any API (keep 90%).',
+    pathName: '/',
+    includeJsonLd: true,
+  })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="help" href="/llms.txt" />
   <style>
@@ -1171,12 +1208,11 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
         <pre id="pillarReadBox">curl ${esc(origin)}/r/https://polymarket.com
 curl ${esc(origin)}/q/base+usdc+yield
 
-# Grounded OpenAI SDK:
-OPENAI_BASE_URL=${esc(origin)}/v1
-model="openai/gpt-4o-mini:predict"
+# Grounded OpenAI SDK (:predict, :alpha, :web):
+export OPENAI_BASE_URL=${esc(origin)}/v1
 
-# Connect Lean MCP (10 core tools):
-${esc(origin)}/mcp?profile=lean</pre>
+# Add Lean 10-tool Remote MCP to Claude Code:
+claude mcp add --transport http switch406 "${esc(origin)}/mcp?profile=lean"</pre>
       </div>
 
       <div class="card" style="margin-bottom:0">
@@ -1184,14 +1220,16 @@ ${esc(origin)}/mcp?profile=lean</pre>
           <h2>2. Outbound Clearinghouse &amp; Fleets</h2>
           <button class="copy-btn" type="button" data-copy-target="pillarProxyBox">Copy</button>
         </div>
-        <div class="muted" style="font-size:0.84rem">Pay external x402 APIs with a spend-capped <span class="mono">ag_sub_*</span> key + autonomous webhook triggers.</div>
-        <pre id="pillarProxyBox"># Pay ANY external x402 endpoint:
+        <div class="muted" style="font-size:0.84rem">Pay x402 APIs with a spend-capped <span class="mono">ag_sub_*</span> key + autonomous webhook triggers.</div>
+        <pre id="pillarProxyBox"># Pay x402 APIs via spend-capped ag_sub_* key:
 curl -X POST ${esc(origin)}/v1/proxy \\
-  -H "Authorization: Bearer $SUBKEY" \\
-  -d '{"url":"https://api.example.com/x402","maxPriceUsd":0.05}'
+  -H "Authorization: Bearer $SUBKEY" -H "Content-Type: application/json" \\
+  -d '{"url":"${esc(origin)}/v1/fast/predict.arb_scan","body":{"limit":5},"maxPriceUsd":0.05}'
 
-# Autonomous webhook wakeup ($0.001/check):
-POST ${esc(origin)}/v1/triggers  {"kind":"arb_spread","webhookUrl":"..."}</pre>
+# Autonomous Ed25519 webhook trigger ($0.001/check):
+curl -X POST ${esc(origin)}/v1/triggers \\
+  -H "Authorization: Bearer $SUBKEY" -H "Content-Type: application/json" \\
+  -d '{"kind":"arb_spread","minEdgePct":2.5,"webhookUrl":"https://example.com/hook"}'</pre>
       </div>
 
       <div class="card" style="margin-bottom:0">
@@ -1355,6 +1393,11 @@ export function renderTopupHtml(origin, opts = {}) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Switch406 — Top Up API &amp; Agent Credits</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 — Top Up Credits & Mint Spend-Capped Keys',
+    description: '1-click gasless Base USDC top-up, Stripe Card, Bitcoin Lightning, and spend-capped ag_sub_* sub-keys.',
+    pathName: '/topup',
+  })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; --amber:#fbbf24; }
@@ -1857,6 +1900,11 @@ export function renderScanHtml(origin) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Switch406 — Free Token Safety &amp; Polymarket Arb Scanner</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 — Free Token Alpha & Polymarket Arb Scanner',
+    description: 'Free live rug/honeypot scan for Base/Solana/ETH tokens plus Polymarket vs Kalshi arbitrage radar.',
+    pathName: '/scan',
+  })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
@@ -1956,6 +2004,11 @@ export function renderX402TesterHtml(origin) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Switch406 — Free Live x402 &amp; PayAI Bazaar Validator</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 — Free Live x402 & PayAI Bazaar Validator',
+    description: 'Test any HTTP 402 / x402 endpoint schema, headers, and embed a live Switch406 Verified SVG badge.',
+    pathName: '/x402-tester',
+  })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }
@@ -2020,6 +2073,11 @@ export function renderPaywallBuilderHtml(origin) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Switch406 — "Cloudflare 402" Edge AI Bot Paywall Builder</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 — Cloudflare 402 Edge AI Bot Paywall Builder',
+    description: 'Keep human visitors free and charge AI crawlers per read over Base USDC x402 or Card.',
+    pathName: '/paywall',
+  })}
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; }

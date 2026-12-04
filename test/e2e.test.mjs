@@ -2982,3 +2982,90 @@ test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana
     await new Promise((r) => extServer.close(r))
   }
 })
+
+test('19. Promotion readiness: /og.png 1200x630 PNG, Twitterbot unfurl HTML vs JSON API, same-origin /v1/proxy & standby preflight quote', async () => {
+  const extServer = http.createServer((req, res) => {
+    const reqDef = {
+      scheme: 'exact',
+      network: 'eip155:8453',
+      amount: '10000',
+      payTo: '0xeDC5e77f1f0a2dd9Ab919687d54af2f312387A63',
+      asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+      maxTimeoutSeconds: 60,
+      extra: { name: 'USD Coin', version: '2' },
+    }
+    const ch = { x402Version: 2, accepts: [reqDef], resource: { url: 'http://127.0.0.1/ext' } }
+    res.writeHead(402, {
+      'Content-Type': 'application/json',
+      'PAYMENT-REQUIRED': Buffer.from(JSON.stringify(ch), 'utf8').toString('base64'),
+    })
+    res.end(JSON.stringify(ch))
+  })
+  await new Promise((r) => extServer.listen(0, '127.0.0.1', r))
+  const extBase = `http://127.0.0.1:${extServer.address().port}`
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-t19-'))
+  const app = createSwitchServer({
+    dataDir: tmpDir,
+    allowLoopbackInspectorForTest: true,
+    proxySignerKey: '',
+  })
+  const { url } = await app.listen(0)
+
+  try {
+    // 19A. Pure-Node 1200x630 /og.png check
+    const ogResp = await fetch(`${url}/og.png`)
+    assert.equal(ogResp.status, 200)
+    assert.equal(ogResp.headers.get('content-type'), 'image/png')
+    const ogBuf = Buffer.from(await ogResp.arrayBuffer())
+    assert.equal(ogBuf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+    assert.equal(ogBuf.readUInt32BE(16), 1200)
+    assert.equal(ogBuf.readUInt32BE(20), 630)
+
+    // 19B. Twitterbot gets HTML + OG tags + JSON-LD even on Accept: */*; default client gets JSON
+    const botHtmlResp = await fetch(`${url}/`, { headers: { Accept: '*/*', 'User-Agent': 'Twitterbot/1.0' } })
+    assert.equal(botHtmlResp.status, 200)
+    assert.match(botHtmlResp.headers.get('content-type') || '', /text\/html/)
+    const botHtml = await botHtmlResp.text()
+    assert.match(botHtml, /property="og:image" content="[^"]+\/og\.png"/)
+    assert.match(botHtml, /summary_large_image/)
+    assert.match(botHtml, /application\/ld\+json/)
+
+    const apiRootResp = await fetch(`${url}/`, { headers: { Accept: '*/*', 'User-Agent': 'curl/8.5.0' } })
+    assert.match(apiRootResp.headers.get('content-type') || '', /application\/json/)
+    const apiRoot = await apiRootResp.json()
+    assert.equal(apiRoot.service, 'Switch406')
+
+    // 19C. Same-origin /v1/proxy works with empty proxySignerKey; external 402 returns standby preflight quote with $0 charged
+    const buyer = (await postJson(`${url}/v1/agents/register`, { name: 't19-buyer' })).body
+    app.ledger.deposit({ agentId: buyer.agentId, amountNano: usdToNano('1.00'), txId: 't19-seed' })
+    const selfProxy = await postJson(
+      `${url}/v1/proxy`,
+      { url: `${url}/v1/act/util.sha256`, method: 'POST', body: { text: 'same-origin-proxy' }, maxPriceUsd: 0.05 },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(selfProxy.status, 200)
+    assert.equal(selfProxy.body.mode, 'proxy_internal_settled')
+    assert.equal(selfProxy.body.clearingFeeUsd, '0.000000')
+    assert.equal(selfProxy.body.output.output.sha256, sha256Hex('same-origin-proxy'))
+
+    const beforeQuote = app.ledger.getAgent(buyer.agentId).spendableNano
+    const standby = await postJson(
+      `${url}/v1/proxy`,
+      { url: `${extBase}/ext`, method: 'POST', body: {}, maxPriceUsd: 0.05 },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(standby.status, 503)
+    assert.equal(standby.body.code, 'outbound_signer_standby')
+    assert.equal(standby.body.chargedUsd, '0.000000')
+    assert.equal(standby.body.quote.upstreamPriceUsd, '0.010000')
+    assert.equal(standby.body.quote.clearingFeeUsd, '0.000500')
+    assert.equal(app.ledger.getAgent(buyer.agentId).spendableNano, beforeQuote)
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
+    extServer.closeAllConnections?.()
+    await new Promise((r) => extServer.close(r))
+  }
+})
