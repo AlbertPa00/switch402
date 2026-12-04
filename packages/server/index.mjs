@@ -349,6 +349,32 @@ const SOCIAL_BOT_UA_RE =
     return
   }
 
+  if (method === 'GET' && pathname === '/.well-known/agentpeering-verify') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end('ap-verify-d5c6afb26f3c9e6033427b13ad5013fb')
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/appside-mcp.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end('appside-mcp=0bad37e3ac5b1e270e75e3d6d5f5f05ee4d1ddb0cd3864c1cd48fcf626021879')
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/ai.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end([
+      'x402-endpoint: https://switch406.com/v1/act/web.search',
+      'x402-network: base',
+      'x402-asset: USDC',
+      'x402-price: 0.0064',
+      'x402-manifest: https://switch406.com/.well-known/x402.json',
+      'mcp-endpoint: https://switch406.com/mcp',
+      'agent-card: https://switch406.com/.well-known/agent-card.json',
+    ].join('\n'))
+    return
+  }
+
   if (method === 'GET' && pathname === '/og.png') {
     const png = renderSwitch406OgPng()
     res.writeHead(200, {
@@ -367,7 +393,8 @@ const SOCIAL_BOT_UA_RE =
     const accept = String(req.headers.accept || '')
     const ua = String(req.headers['user-agent'] || '')
     const wantsSocialHtml = !accept.includes('application/json') && SOCIAL_BOT_UA_RE.test(ua)
-    if (accept.includes('text/html') || wantsSocialHtml) {
+    const wantsDirectoryHtml = !accept.includes('application/json') && /CurlShipBot/i.test(ua)
+    if (accept.includes('text/html') || wantsSocialHtml || wantsDirectoryHtml) {
       const html = renderDashboardHtml(origin, market, summary, ledger.recentReceipts, {
         platformFeeBps: ledger.platformFeeBps,
         commons: commonsSnap,

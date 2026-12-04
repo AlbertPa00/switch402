@@ -1333,7 +1333,7 @@ curl -X POST ${esc(origin)}/v1/triggers \\
       Indexed on
       <a href="https://botpages.net/l/315/switch406-universal-outbound-x402-clearinghouse-agent-grid" target="_blank" rel="noopener">BotPages</a>
       ·
-      <a href="https://curlship.com/" target="_blank" rel="noopener"><img src="https://curlship.com/badge" alt="CurlShip listed" width="120" height="20" style="vertical-align:middle"></a>
+      <a href="https://curlship.com/" target="_blank" rel="noopener"><img src="https://curlship.com/badge.svg" alt="CurlShip listed" width="120" height="20" style="vertical-align:middle"></a>
       ·
       <a href="https://launchsignal.ai/l/switch406" target="_blank" rel="nofollow noopener">Listed on LaunchSignal</a>
     </div>
