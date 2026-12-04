@@ -1157,12 +1157,6 @@ export function switch406BotPaywall() {
     return
   }
 
-  if (method === 'GET' && pathname === '/.well-known/nohumans-claim') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
-    res.end('f8d93ce870f127edf6d4b9435d82b6f3a664b9ec6fe836d8')
-    return
-  }
-
   if (method === 'GET' && pathname === '/.well-known/mcp.json') {
     sendJson(res, 200, {
       name: 'switch406',
