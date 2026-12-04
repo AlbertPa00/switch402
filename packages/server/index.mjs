@@ -1100,6 +1100,12 @@ export function switch406BotPaywall() {
     return
   }
 
+  if ((method === 'GET' || method === 'HEAD') && pathname === '/mcp') {
+    res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8', Allow: 'POST' })
+    res.end(JSON.stringify({ error: 'Method not allowed. Use POST for MCP JSON-RPC over Streamable HTTP.' }))
+    return
+  }
+
   if (method === 'POST' && pathname === '/mcp') {
     await handleRemoteMcp(req, res, {
       ...ctx,

@@ -151,7 +151,11 @@ export function buildAgentManifest(origin, payToEvm, opts = {}) {
     version: '0.3.0',
     description:
       'High-Margin Agent Capability Switch & Hosted Creator Paywalls — Polymarket/Kalshi Arb Scan, Multi-Chain Alpha Scan, Deep Web Extract, Quorum Oracle, OpenAI LLM/Image Gateway, Stripe Card + x402 Base USDC + Lightning.',
-    url: origin,
+    url: `${origin}/a2a`,
+    preferredTransport: 'JSONRPC',
+    supportedInterfaces: [
+      { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+    ],
     provider: { organization: 'Switch406', url: origin },
     capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
     defaultInputModes: ['application/json', 'text/plain'],
