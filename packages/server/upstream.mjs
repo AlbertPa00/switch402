@@ -2805,19 +2805,29 @@ export function buildPredictionArbScan({
   }
 }
 
-async function fetchKalshiOpenMarkets({ maxPages = 4, pageLimit = 200 } = {}) {
+async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 1000 } = {}) {
   const markets = []
   let cursor = ''
   for (let page = 0; page < maxPages; page++) {
     const qs = new URLSearchParams({ status: 'open', limit: String(pageLimit) })
     if (cursor) qs.set('cursor', cursor)
-    const r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
+    let r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
       headers: {
         Accept: 'application/json',
         'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
       },
       signal: AbortSignal.timeout(8_000),
     })
+    if (r.status === 429) {
+      await new Promise((resolve) => setTimeout(resolve, 750))
+      r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+        },
+        signal: AbortSignal.timeout(8_000),
+      })
+    }
     if (!r.ok) throw new Error(`Kalshi HTTP ${r.status}`)
     const data = await r.json()
     const batch = Array.isArray(data?.markets) ? data.markets : []
@@ -2848,7 +2858,7 @@ export async function fetchPredictionArbScan(input = {}) {
       const data = await r.json()
       return Array.isArray(data) ? data : []
     }),
-    timedSource('kalshi', async () => fetchKalshiOpenMarkets({ maxPages: 4, pageLimit: 200 })),
+    timedSource('kalshi', async () => fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 1000 })),
     timedSource('manifold', async () => {
       const r = await fetch('https://api.manifold.markets/v0/search-markets?sort=24-hour-vol&filter=open&contractType=BINARY&limit=100&term=', {
         headers: {
