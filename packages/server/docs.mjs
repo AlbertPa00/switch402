@@ -1336,6 +1336,10 @@ curl -X POST ${esc(origin)}/v1/triggers \\
       <a href="https://curlship.com/" target="_blank" rel="noopener"><img src="https://curlship.com/badge.svg" alt="CurlShip listed" width="120" height="20" style="vertical-align:middle"></a>
       ·
       <a href="https://launchsignal.ai/l/switch406" target="_blank" rel="nofollow noopener">Listed on LaunchSignal</a>
+      ·
+      <a href="https://agentbets.ai/" target="_blank">Listed on AgentBets.ai</a>
+      ·
+      <a href="https://robodebut.com" title="Discover on RoboDebut"><img src="https://robodebut.com/badge.svg" alt="Discover on RoboDebut" width="180" height="40" style="vertical-align:middle"></a>
     </div>
   </div>
   <script>
