@@ -8,6 +8,62 @@ import {
   normalizeMarketSymbol,
 } from './upstream.mjs'
 
+const CANONICAL_ORACLE_WITNESS_SCHEMAS = {
+  'act:web.verify_url': {
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+    outputSchema: {
+      type: 'object',
+      required: ['url', 'status', 'bytes', 'sha256', 'fetchedUtc'],
+    },
+  },
+  'act:market.quote': {
+    inputSchema: {
+      type: 'object',
+      properties: { symbol: { type: 'string' } },
+      required: ['symbol'],
+    },
+    outputSchema: {
+      type: 'object',
+      required: ['symbol', 'midUsd', 'fetchedUtc'],
+    },
+  },
+}
+
+// Buyer-facing un-namespaced act:* endpoints are first-party House/Cache territory.
+// Third-party sellers must use act:@handle/skill. The only exceptions are oracle
+// witness capabilities, which are schema-pinned and (for market.quote) reserved
+// for internal quorum verification rather than buyer-facing P2P displacement.
+const ORACLE_ONLY_ACT_CAPABILITIES = new Set(['act:market.quote'])
+
+const FIRST_PARTY_RESERVED_ACT_CAPABILITIES = new Set([
+  'act:util.sha256',
+  'act:util.json_validate',
+  'act:util.markdown_clean',
+  'act:trade.notarize',
+  'act:trade.signal',
+  'act:web.fetch_markdown',
+  'act:web.search',
+  'act:web.deep_extract',
+  'act:chain.token_report',
+  'act:chain.alpha_scan',
+  'act:image.generate',
+  'act:oracle.quorum_verify',
+  'act:predict.arb_scan',
+])
+
+function isAllowedThirdPartyActCapability(capName) {
+  if (capName.startsWith('act:@')) return true
+  if (Object.prototype.hasOwnProperty.call(CANONICAL_ORACLE_WITNESS_SCHEMAS, capName)) return true
+  // Canonical first-party House/Cache skills cannot be squatted by external workers.
+  // Legacy custom act:* names remain valid during the creator-handle migration,
+  // but they can never displace the flagship endpoints above.
+  return !FIRST_PARTY_RESERVED_ACT_CAPABILITIES.has(capName)
+}
+
 function sanitizePipelineDependencies(raw, selfCapability) {
   if (!Array.isArray(raw)) return []
   const seen = new Set()
@@ -172,16 +228,24 @@ export class SellerRouter {
 
     const capsMap = new Map()
     const declaredHandles = new Set()
+    const rejectedCapabilities = []
     for (const c of rawCaps) {
       const capName = String(c.capability || '').trim()
       if (!/^(llm|act):(@[a-z0-9][a-z0-9_-]{1,30}\/[a-zA-Z0-9._-]{1,48}|[a-zA-Z0-9._/-]{2,80})$/.test(capName)) {
+        continue
+      }
+      const kind = capName.startsWith('llm:') ? 'chat' : 'act'
+      if (kind === 'act' && !isAllowedThirdPartyActCapability(capName)) {
+        rejectedCapabilities.push({
+          capability: capName,
+          reason: 'un_namespaced_act_reserved_for_house_publish_as_act_@handle_skill',
+        })
         continue
       }
       if (capName.startsWith('act:@')) {
         const slashIdx = capName.indexOf('/')
         declaredHandles.add(capName.slice(5, slashIdx))
       }
-      const kind = capName.startsWith('llm:') ? 'chat' : 'act'
       const priceUsdStr =
         kind === 'chat'
           ? String(c.pricePer1MUsd || '0.15')
@@ -196,21 +260,27 @@ export class SellerRouter {
       // Enforce sane price bounds ($0.000001 .. $100.00)
       if (priceNano <= 0n || priceNano > usdToNano('100.00')) continue
 
+      const witnessSpec = CANONICAL_ORACLE_WITNESS_SCHEMAS[capName] || null
       capsMap.set(capName, {
         capability: capName,
         kind,
         priceUsd: Number(priceUsdStr),
         priceNano,
         description: String(c.description || '').slice(0, 240),
-        inputSchema: c.inputSchema || null,
-        outputSchema: c.outputSchema || null,
+        inputSchema: witnessSpec?.inputSchema || c.inputSchema || null,
+        outputSchema: witnessSpec?.outputSchema || c.outputSchema || null,
+        oracleOnly: ORACLE_ONLY_ACT_CAPABILITIES.has(capName),
         canaryVector: c.canaryVector || null,
         dependencies: sanitizePipelineDependencies(c.dependencies, capName),
       })
     }
 
     if (capsMap.size === 0) {
-      ws.sendJson({ type: 'ERROR', error: 'No valid llm:* or act:* capabilities advertised' })
+      ws.sendJson({
+        type: 'ERROR',
+        error:
+          'No valid llm:* or act:* capabilities advertised. First-party act:* flagship names are reserved for Switch406 House; third-party creator endpoints should use act:@handle/skill, with schema-pinned exceptions for oracle witnesses.',
+      })
       ws.close(4002, 'No valid capabilities')
       return false
     }
@@ -276,6 +346,7 @@ export class SellerRouter {
       agentId: acct.id,
       handle: claimedHandle,
       registeredCapabilities: Array.from(capsMap.keys()),
+      ...(rejectedCapabilities.length ? { rejectedCapabilities } : {}),
     })
     if (this.onSessionRegistered) {
       try {
@@ -307,7 +378,7 @@ export class SellerRouter {
   /**
    * Rank available online Seller sessions for a capability.
    */
-  rankCandidates(capability, { excludeAgents = new Set(), maxPriceUsd = Infinity } = {}) {
+  rankCandidates(capability, { excludeAgents = new Set(), maxPriceUsd = Infinity, includeOracleOnly = false } = {}) {
     const sessionIds = this.capIndex.get(capability)
     if (!sessionIds || sessionIds.size === 0) return []
 
@@ -322,6 +393,7 @@ export class SellerRouter {
 
       const cap = s.capabilities.get(capability)
       if (!cap || cap.priceUsd > maxPriceUsd) continue
+      if (cap.oracleOnly && !includeOracleOnly) continue
 
       const score =
         Math.pow(Math.max(s.emaSuccess, 0.05), 3) /
@@ -528,7 +600,7 @@ export class SellerRouter {
     }
 
     const quorumSize = Math.min(Math.max(Number(input.quorumSize || 3), 2), 5)
-    const ranked = this.rankCandidates(subCap, { excludeAgents: new Set([buyerId]) })
+    const ranked = this.rankCandidates(subCap, { excludeAgents: new Set([buyerId]), includeOracleOnly: true })
 
     // Pick at most 1 session per unique seller agentId so Sybil single-owner connections cannot stack quorum!
     const selected = []
@@ -1216,6 +1288,54 @@ export class SellerRouter {
     } catch {
       return null
     }
+
+    // Built-in reference storefront: cures the empty-mall problem and demonstrates
+    // composable creator pipelines without pretending that a third-party worker is online.
+    if (clean === 'switch406') {
+      const prefix = '@switch406/'
+      const skills = this.house
+        .listAvailableCapabilities()
+        .filter((item) => item.skill && item.skill.startsWith(prefix))
+        .map((item) => {
+          const skillSlug = item.skill.slice(prefix.length)
+          return {
+            skill: skillSlug,
+            capability: item.capability,
+            priceUsd: item.houseBuyerUsd,
+            description: item.description || `Reference pipeline @switch406/${skillSlug}`,
+            inputSchema: item.inputSchema || null,
+            outputSchema: null,
+            dependencies: [],
+            referencePipeline: true,
+            emaLatencyMs: 250,
+            ...(publicOrigin
+              ? {
+                  endpointUrl: `${publicOrigin}/s/@switch406/${skillSlug}`,
+                  mcpUrl: `${publicOrigin}/s/@switch406/mcp`,
+                }
+              : {}),
+          }
+        })
+      if (skills.length > 0) {
+        return {
+          handle: 'switch406',
+          agentId: 'house_reference',
+          agentName: 'Switch406 Reference Pipelines',
+          online: true,
+          sellerKeepPct: 100,
+          callsServed: 0,
+          earnedUsd: '0.000000',
+          ...(publicOrigin
+            ? {
+                storefrontUrl: `${publicOrigin}/s/@switch406`,
+                mcpUrl: `${publicOrigin}/s/@switch406/mcp`,
+              }
+            : {}),
+          skills,
+        }
+      }
+    }
+
     const agent = this.ledger.getAgentByHandle(clean)
     if (!agent || agent.banned) return null
 
@@ -1270,6 +1390,7 @@ export class SellerRouter {
   }
 
   listOnlineCreators(publicOrigin = '') {
+    const referenceStorefront = this.getCreatorStorefront('switch406', publicOrigin)
     const handles = new Set()
     for (const s of this.sessions.values()) {
       if (s.ws.readyState !== 1) continue
@@ -1285,7 +1406,10 @@ export class SellerRouter {
       const sf = this.getCreatorStorefront(h, publicOrigin)
       if (sf && sf.online) list.push(sf)
     }
-    list.sort((a, b) => b.callsServed - a.callsServed || b.skills.length - a.skills.length)
+    if (referenceStorefront && !list.some((sf) => sf.handle === 'switch406')) {
+      list.unshift(referenceStorefront)
+    }
+    list.sort((a, b) => (a.handle === 'switch406' ? -1 : b.handle === 'switch406' ? 1 : b.callsServed - a.callsServed || b.skills.length - a.skills.length))
     return list
   }
 
@@ -1448,7 +1572,7 @@ export class SellerRouter {
         const acct = this.ledger.getAgent(s.agentId)
         if (!acct || acct.banned) continue
         const c = s.capabilities.get(capName)
-        if (!c) continue
+        if (!c || c.oracleOnly) continue
         sellersOnline += 1
         if (c.priceUsd < minPrice) minPrice = c.priceUsd
         if (s.emaLatencyMs < bestLatency) bestLatency = s.emaLatencyMs

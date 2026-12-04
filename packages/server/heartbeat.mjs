@@ -11,18 +11,20 @@ import { nanoToUsd, usdToNano } from '../protocol/index.mjs'
 export function isHighValueHeartbeatCapability(capability) {
   const cap = String(capability || '').trim()
   if (!cap || cap === 'llm:switch402/instant-test') return false
-  if (cap.startsWith('llm:')) return true
+  // Heartbeat subsidies exist to benchmark Creator storefront endpoints and
+  // independent quorum witnesses — never zero-value util.* / trade.notarize
+  // farming endpoints or first-party House skills.
   if (cap.startsWith('act:@')) return true
-  if (
-    cap.startsWith('act:web.') ||
-    cap.startsWith('act:chain.') ||
-    cap.startsWith('act:oracle.') ||
-    cap.startsWith('act:market.') ||
-    cap.startsWith('act:trade.')
-  ) {
-    return true
-  }
+  if (cap === 'act:web.verify_url' || cap === 'act:market.quote') return true
+  if (cap.startsWith('llm:')) return true
   return false
+}
+
+function heartbeatSampleInput(capability, canaryVector) {
+  if (canaryVector?.input) return canaryVector.input
+  if (capability === 'act:web.verify_url') return { url: 'https://example.com' }
+  if (capability === 'act:market.quote') return { symbol: 'BTC-USD' }
+  return { text: 'switch402-heartbeat' }
 }
 
 /**
@@ -211,7 +213,7 @@ export class HeartbeatBuyer {
         return { settled: false }
       } else {
         const skill = cap.capability.slice(4)
-        const sampleInput = cap.canaryVector?.input || { text: 'switch402-heartbeat', url: 'https://example.com' }
+        const sampleInput = heartbeatSampleInput(cap.capability, cap.canaryVector)
         const out = await this.router.routeAct({
           buyerId: this.buyerId,
           reservationId,

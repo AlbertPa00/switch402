@@ -370,11 +370,29 @@ export function createOracleCapabilities({
         capability: 'act:web.verify_url',
         pricePerCallUsd: verifyPriceUsd,
         description: 'P2P decentralized HTTP notary witness (status + sha256 + bytes)',
+        inputSchema: {
+          type: 'object',
+          properties: { url: { type: 'string' } },
+          required: ['url'],
+        },
+        outputSchema: {
+          type: 'object',
+          required: ['url', 'status', 'bytes', 'sha256', 'fetchedUtc'],
+        },
       },
       {
         capability: 'act:market.quote',
         pricePerCallUsd: quotePriceUsd,
         description: 'P2P multi-venue crypto spot ticker witness (Binance Vision + Coinbase)',
+        inputSchema: {
+          type: 'object',
+          properties: { symbol: { type: 'string' } },
+          required: ['symbol'],
+        },
+        outputSchema: {
+          type: 'object',
+          required: ['symbol', 'midUsd', 'fetchedUtc'],
+        },
       },
     ],
     handlers: {

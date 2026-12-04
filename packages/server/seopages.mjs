@@ -160,13 +160,13 @@ export function renderTokenPageHtml(origin, chain, address, report, scanError) {
 
 export function renderArbLeaderboardHtml(origin, scan, scanError) {
   const canonical = `${origin}/arb`
-  const title = 'Live Polymarket × Kalshi arbitrage leaderboard | Switch406'
-  const desc = 'Auto-refreshing public leaderboard of cross-venue prediction-market mispricings, Dutch-book underrounds and wide spreads — free preview of the predict.arb_scan x402 API.'
+  const title = 'Live Polymarket × Kalshi × Manifold arbitrage terminal | Switch406'
+  const desc = 'Auto-refreshing multi-venue prediction-market terminal: verified cross-venue probability mispricings, Dutch-book sums and realistic market-making spreads — free preview of the predict.arb_scan x402 API.'
 
   const rowHtml = (rows, cols) => rows.length
-    ? `<table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows
+    ? `<div style="overflow-x:auto"><table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows
         .map((r) => `<tr>${cols.map((c) => `<td>${c[1](r)}</td>`).join('')}</tr>`)
-        .join('')}</tbody></table>`
+        .join('')}</tbody></table></div>`
     : '<div class="muted">None detected in the current scan window.</div>'
 
   const edge = (r) => {
@@ -176,29 +176,84 @@ export function renderArbLeaderboardHtml(origin, scan, scanError) {
     if (!Number.isFinite(pct)) pct = 0
     return `<span style="color:var(--green);font-weight:700">${pct.toFixed(2)}%</span>`
   }
-  const q = (r) => esc(String(r.question || r.title || r.polymarketQuestion || r.eventTitle || '—')).slice(0, 90)
+  const q = (r) => esc(String(r.question || r.title || r.polymarketQuestion || r.marketA || r.eventTitle || '—')).slice(0, 90)
+  const linkOut = (url, label = 'open') =>
+    url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : '<span class="muted">—</span>'
+  const pctProb = (v) => {
+    const n = Number(v)
+    if (!Number.isFinite(n)) return '—'
+    return `${(n * 100).toFixed(1)}%`
+  }
 
   let inner
   if (scanError || !scan) {
-    inner = `<div class="card"><h1>Leaderboard refreshing…</h1><div class="muted">Live venue fetch failed this round (${esc(String(scanError || 'unknown')).slice(0, 140)}). The page auto-refreshes; the API has independent retries:</div>
+    inner = `<div class="card"><h1>Terminal refreshing…</h1><div class="muted">Live venue fetch failed this round (${esc(String(scanError || 'unknown')).slice(0, 140)}). The page auto-refreshes; the API has independent retries:</div>
     <pre>curl -X POST ${esc(origin)}/v1/act/predict.arb_scan -H "Content-Type: application/json" -d '{}'</pre></div>`
   } else {
-    const multi = (scan.multiOutcomeArbs || []).slice(0, 5)
-    const cross = (scan.crossVenueMatches || []).slice(0, 5)
-    const wide = (scan.wideSpreadOpportunities || []).slice(0, 5)
+    const multi = (scan.multiOutcomeArbs || []).slice(0, 8)
+    const cross = (scan.crossVenueMatches || []).slice(0, 8)
+    const wide = (scan.wideSpreadOpportunities || []).slice(0, 8)
     const top = (scan.topMarkets || []).slice(0, 5)
+    const firstAlert = multi[0] || cross[0] || wide[0] || null
+    const alertEdge = Math.max(0.5, Number(firstAlert?.edgePct ?? (firstAlert?.crossVenueEdgeBps || 120) / 100 ?? 1.5))
+    const alertSnippet = `curl -X POST ${origin}/v1/triggers \\
+  -H "Authorization: Bearer YOUR_AG_SUB_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"kind":"arb_spread","query":"${String(scan.query || '').replace(/"/g, '\\"')}","minEdgePct":${alertEdge.toFixed(1)},"webhookUrl":"https://your-agent.example/hook","intervalSeconds":300}'`
+    const venueLine = `Scanned ${scan.scannedPolymarketEvents || 0} Polymarket events + ${scan.scannedKalshiMarkets || scan.scannedKalshiEvents || 0} Kalshi markets + ${scan.scannedManifoldMarkets || 0} Manifold markets`
+    const sourceLine = Array.isArray(scan.sources) && scan.sources.length
+      ? `<div class="muted" style="margin-top:4px">Sources: ${scan.sources.map((s) => `${esc(s.name)} ${s.ok ? 'ok' : 'error'} ${Number.isFinite(Number(s.ms)) ? `${Number(s.ms)}ms` : ''}`).join(' · ')}</div>`
+      : ''
+
     inner = `<div class="card">
-      <h1>Prediction-market <span>arb radar</span></h1>
-      <div class="muted">Scanned ${scan.scannedPolymarketEvents || 0} Polymarket + ${scan.scannedKalshiEvents || 0} Kalshi events · updated ${esc(String(scan.fetchedUtc || '').replace('T', ' ').slice(0, 19))} UTC · auto-refresh 5 min</div>
-      <h2>Cross-venue mispricings (Polymarket vs Kalshi)</h2>
-      ${rowHtml(cross, [['Market', q], ['Edge', edge], ['Detail', (r) => esc(String(r.detail || r.summary || `PM ${r.polymarketYesProb ?? '—'} vs Kalshi ${r.kalshiYesMid ?? '—'} · buy ${r.buyLowerVenue || 'lower venue'}`)).slice(0, 80)]])}
-      <h2>Dutch-book underrounds (multi-outcome)</h2>
-      ${rowHtml(multi, [['Event', q], ['Venue', (r) => esc(String(r.venue || ''))], ['Edge', edge]])}
-      <h2>Wide spreads (market-making edge)</h2>
-      ${rowHtml(wide, [['Market', q], ['Venue', (r) => esc(String(r.venue || ''))], ['Edge', edge]])}
-      <h2>Highest-volume markets right now</h2>
-      ${rowHtml(top, [['Market', q], ['Venue', (r) => esc(String(r.venue || ''))], ['24h vol', (r) => fmtUsd(r.volume24hUsd)]])}
+      <h1>Prediction-market <span>arb terminal</span></h1>
+      <div class="muted">${esc(venueLine)} · updated ${esc(String(scan.fetchedUtc || '').replace('T', ' ').slice(0, 19))} UTC · auto-refresh 5 min</div>
+      ${sourceLine}
+
+      <h2>Verified cross-venue mispricings</h2>
+      <div class="muted" style="margin-bottom:8px">DF-weighted title matching plus numeric/polarity guards — inverse or different-strike contracts are suppressed.</div>
+      ${rowHtml(cross, [
+        ['Market', q],
+        ['Venues', (r) => `${esc(String(r.venueA || 'polymarket'))} ${pctProb(r.yesProbA ?? (Number(r.polymarketYesProb || 0)))} vs ${esc(String(r.venueB || 'kalshi'))} ${pctProb(r.yesProbB ?? (Number(r.kalshiYesMid || 0)))}`],
+        ['Edge', edge],
+        ['Action', (r) => `<strong>${esc(String(r.buyLowerVenue || 'buy lower YES')).replace(/_/g, ' ')}</strong><br/><span class="muted">${esc(String(r.detail || '')).slice(0, 80)}</span>`],
+        ['Links', (r) => `${linkOut(r.urlA || r.polymarketUrl, 'A')} ${linkOut(r.urlB || r.kalshiUrl, 'B')}`],
+      ])}
+
+      <h2>Dutch-book sums (multi-outcome)</h2>
+      ${rowHtml(multi, [
+        ['Event', q],
+        ['Sum YES', (r) => `<strong class="mono">${r.sumYesProb != null ? Number(r.sumYesProb).toFixed(4) : '—'}</strong>`],
+        ['Action', (r) => `<strong style="color:${r.action === 'underround_buy_all_yes' ? 'var(--green)' : 'var(--amber)'}">${esc(String(r.actionLabel || (r.action === 'underround_buy_all_yes' ? 'BUY ALL YES' : 'OVERROUND / FADE SLATE')))}</strong>`],
+        ['Edge', edge],
+        ['Market', (r) => linkOut(r.url)],
+      ])}
+
+      <h2>Realistic wide spreads (market-making)</h2>
+      <div class="muted" style="margin-bottom:8px">Only live order books: accepting orders, bid ≥ $0.03, ask ≤ $0.97, spread 0.5%–15%. Resolved/ghost 100% spreads are filtered out.</div>
+      ${rowHtml(wide, [
+        ['Market', q],
+        ['Bid / Ask', (r) => `<span class="mono">${r.bestBid != null ? Number(r.bestBid).toFixed(3) : '—'} / ${r.bestAsk != null ? Number(r.bestAsk).toFixed(3) : '—'}</span>`],
+        ['Spread', (r) => `<span class="mono">${Number(r.spreadBps || 0)} bps</span>`],
+        ['Edge', edge],
+        ['Market', (r) => linkOut(r.url)],
+      ])}
+
+      <h2>Highest-volume Polymarket markets right now</h2>
+      ${rowHtml(top, [
+        ['Market', q],
+        ['YES mid', (r) => pctProb(r.yesProb)],
+        ['24h vol', (r) => fmtUsd(r.volume24hUsd)],
+        ['Market', (r) => linkOut(r.url)],
+      ])}
     </div>
+
+    <div class="card">
+      <h2>1-click webhook alert snippet ($0.001/eval)</h2>
+      <div class="muted">Paste a spend-capped <span class="mono">ag_sub_*</span> key and this creates a signed autonomous alert for the current arb scan. No terminal required after key minting at <a href="/topup">/topup</a>.</div>
+      <pre>${esc(alertSnippet)}</pre>
+    </div>
+
     <div class="card">
       <h2>Bot access — $0.016–$0.020/call</h2>
       <pre>curl -X POST ${esc(origin)}/v1/act/predict.arb_scan -H "Content-Type: application/json" -d '{"q":"fed","minVolume24hUsd":5000}'</pre>
@@ -224,7 +279,7 @@ export function renderArbLeaderboardHtml(origin, scan, scanError) {
 </head>
 <body>
   <div class="wrap">
-    <div style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a> · <a href="/scan">Scanner</a> · <a href="/x402-tester">x402 Tester</a></div>
+    <div style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a> · <a href="/scan">Scanner</a> · <a href="/topup">Get API Key</a> · <a href="/x402-tester">x402 Tester</a></div>
     ${inner}
   </div>
 </body>

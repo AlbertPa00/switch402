@@ -176,6 +176,9 @@ export class HouseUpstream {
       'chain.alpha_scan': '0.0200',
       'oracle.quorum_verify': '0.0200',
       'predict.arb_scan': '0.0160',
+      '@switch406/whale-token-audit': '0.0240',
+      '@switch406/polymarket-brief': '0.0240',
+      '@switch406/verified-scrape': '0.0200',
     }
 
     this.skillMeta = {
@@ -338,6 +341,40 @@ export class HouseUpstream {
           },
         },
         example: { symbol: 'ETH-USD', interval: '5m' },
+      },
+      '@switch406/whale-token-audit': {
+        description: 'Reference composable pipeline: multi-chain token alpha scan plus optional spot quote synthesis in one creator-style endpoint',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            address: { type: 'string', description: 'Token contract address (0x EVM or Solana mint)' },
+            chain: { type: 'string', description: 'base, solana, ethereum, arbitrum, or bsc' },
+          },
+          required: ['address'],
+        },
+        example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' },
+      },
+      '@switch406/polymarket-brief': {
+        description: 'Reference composable pipeline: live prediction-market arb scan plus web evidence results for a concise trading brief',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Optional market/theme query such as fed, election, bitcoin' },
+            limit: { type: 'number', description: 'Max scan rows (default 8)' },
+          },
+        },
+        example: { q: 'fed', limit: 8 },
+      },
+      '@switch406/verified-scrape': {
+        description: 'Reference composable pipeline: deep web extraction plus independent HTTP notarization of the first extracted source',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Research query' },
+            url: { type: 'string', description: 'Optional direct URL to read and notarize instead of search' },
+          },
+        },
+        example: { q: 'x402 autonomous payments Base' },
       },
       'trade.notarize': {
         description: 'Cryptographic pre-trade / bounty commitment notary: canonical JSON SHA-256 digest + UTC timestamp + verifiable Switch402 receipt',
@@ -915,6 +952,122 @@ export class HouseUpstream {
         }
       }
 
+      case '@switch406/whale-token-audit': {
+        const rawAddress = String(input.address ?? input.token ?? '').trim()
+        const rawChain = String(input.chain || '').trim().toLowerCase()
+        const report = await fetchAlphaScanReport(rawAddress, rawChain)
+        let quote = null
+        let quoteError = null
+        const symbol = String(report?.token?.symbol || '').replace(/[^A-Za-z0-9]/g, '')
+        if (symbol && symbol.length >= 2 && symbol.length <= 12) {
+          try {
+            quote = await fetchMultiVenueQuote(symbol)
+          } catch (err) {
+            quoteError = err.message || String(err)
+          }
+        }
+        return {
+          wholesaleNano,
+          output: {
+            pipeline: '@switch406/whale-token-audit',
+            steps: [
+              { skill: 'chain.alpha_scan', status: 'completed' },
+              { skill: 'market.quote', status: quote ? 'completed' : 'skipped_or_failed', ...(quoteError ? { error: quoteError } : {}) },
+            ],
+            verdict: {
+              alphaVerdict: report.alphaVerdict || null,
+              safetyScore: report.safetyScore ?? null,
+              momentumScore: report.momentumScore ?? null,
+              riskLevel: report.riskLevel || null,
+            },
+            alphaScan: report,
+            spotQuote: quote,
+            composeTemplate: 'npx switch402 publish --handle you --skill whale-audit --price 0.04 --script ./pipeline.mjs --dependencies chain.alpha_scan,market.quote',
+            generatedUtc: new Date().toISOString(),
+          },
+        }
+      }
+
+      case '@switch406/polymarket-brief': {
+        const q = String(input.q || input.query || '').trim()
+        const limit = Math.min(Math.max(Number(input.limit || 8), 1), 15)
+        const [arbScan, searchOut] = await Promise.all([
+          fetchPredictionArbScan({ q, limit }),
+          q ? this.searchFn(q, 5) : Promise.resolve([]),
+        ])
+        const searchResults = Array.isArray(searchOut) ? searchOut : searchOut?.results || []
+        const topEdges = [
+          ...(arbScan.crossVenueMatches || []).slice(0, 3).map((m) => ({
+            type: 'cross_venue',
+            market: m.marketA || m.polymarketQuestion || m.title,
+            edgePct: Number(((m.crossVenueEdgeBps || 0) / 100).toFixed(2)),
+            action: m.buyLowerVenue,
+          })),
+          ...(arbScan.multiOutcomeArbs || []).slice(0, 3).map((m) => ({
+            type: 'dutch_book',
+            market: m.title,
+            edgePct: m.edgePct,
+            action: m.actionLabel || m.action,
+          })),
+        ].sort((a, b) => Number(b.edgePct || 0) - Number(a.edgePct || 0))
+        return {
+          wholesaleNano,
+          output: {
+            pipeline: '@switch406/polymarket-brief',
+            steps: [
+              { skill: 'predict.arb_scan', status: 'completed' },
+              { skill: 'web.search', status: q ? 'completed' : 'skipped_no_query' },
+            ],
+            query: q || null,
+            headline: topEdges[0]
+              ? `${topEdges[0].type} edge ${topEdges[0].edgePct}% on ${topEdges[0].market}`
+              : 'No actionable prediction-market edge in current scan window',
+            topEdges,
+            arbScan,
+            evidence: searchResults.slice(0, 5),
+            composeTemplate: 'npx switch402 publish --handle you --skill polymarket-brief --price 0.04 --script ./brief.mjs --dependencies predict.arb_scan,web.search',
+            generatedUtc: new Date().toISOString(),
+          },
+        }
+      }
+
+      case '@switch406/verified-scrape': {
+        const directUrl = String(input.url || '').trim()
+        let extraction
+        let verifyTarget = directUrl
+        if (directUrl) {
+          const page = await this.readerFn(directUrl, Math.min(Math.max(Number(input.maxChars || 6000), 400), 12_000))
+          extraction = { mode: 'direct_url', page, sources: [{ url: directUrl, title: page.title || '', ok: true }] }
+        } else {
+          const q = String(input.q || input.query || '').trim()
+          if (!q) throw new Error('@switch406/verified-scrape requires either "url" or research query "q"')
+          const deep = await this.executeSkill('web.deep_extract', {
+            q,
+            maxPages: input.maxPages || 2,
+            maxCharsPerPage: input.maxCharsPerPage || 4000,
+          })
+          extraction = { mode: 'research_query', deepExtract: deep.output }
+          verifyTarget = deep.output?.sources?.find((s) => s.ok && s.url)?.url || ''
+        }
+        if (!verifyTarget) throw new Error('verified-scrape found no extractable source URL to notarize')
+        const notary = await this.executeSkill('web.verify_url', { url: verifyTarget })
+        return {
+          wholesaleNano,
+          output: {
+            pipeline: '@switch406/verified-scrape',
+            steps: [
+              { skill: directUrl ? 'web.fetch_markdown' : 'web.deep_extract', status: 'completed' },
+              { skill: 'web.verify_url', status: 'completed' },
+            ],
+            extraction,
+            notarization: notary.output,
+            verifiedSourceUrl: verifyTarget,
+            composeTemplate: 'npx switch402 publish --handle you --skill verified-scrape --price 0.03 --script ./verified.mjs --dependencies web.deep_extract,web.verify_url',
+            generatedUtc: new Date().toISOString(),
+          },
+        }
+      }
+
       default:
         throw new Error(`Unsupported House skill: ${skill}`)
     }
@@ -1057,7 +1210,8 @@ const BASE_CHAIN_ID = 8453
 async function timedSource(name, fn) {
   const started = Date.now()
   try {
-    return { name, ok: true, ms: Date.now() - started, data: await fn() }
+    const data = await fn()
+    return { name, ok: true, ms: Date.now() - started, data }
   } catch (err) {
     return { name, ok: false, ms: Date.now() - started, error: String(err.message || err) }
   }
@@ -2223,6 +2377,74 @@ function jaccardWords(setA, setB) {
   return union > 0 ? inter / union : 0
 }
 
+function extractMarketNumbers(title) {
+  const matches = String(title || '').toLowerCase().match(/\b(?:20\d{2}|\d+(?:\.\d+)?)\b/g) || []
+  return new Set(matches)
+}
+
+function hasNumericMismatch(titleA, titleB) {
+  const a = extractMarketNumbers(titleA)
+  const b = extractMarketNumbers(titleB)
+  if (a.size === 0 && b.size === 0) return false
+  for (const n of a) if (b.has(n)) return false
+  // Numbers are usually strike/year/expiry constraints. If they do not overlap,
+  // or only one venue states them, the contracts are not the same underlying bet.
+  return true
+}
+
+const INVERTING_MARKET_WORDS = new Set([
+  'cease', 'ceases', 'stop', 'stops', 'resign', 'resigns', 'resignation', 'removed', 'removal',
+  'lose', 'loses', 'loss', 'fail', 'fails', 'failed', 'not', 'never', 'die', 'dies', 'death',
+  'assassinated', 'impeached', 'convicted', 'against', 'oppose', 'opposes', 'crash', 'collapse',
+])
+
+function hasInvertedMeaning(tokensA, tokensB) {
+  let aInv = 0
+  let bInv = 0
+  for (const w of tokensA) if (INVERTING_MARKET_WORDS.has(w)) aInv += 1
+  for (const w of tokensB) if (INVERTING_MARKET_WORDS.has(w)) bInv += 1
+  return (aInv === 0) !== (bInv === 0)
+}
+
+function buildWeightedTitleComparator(candidates) {
+  const df = new Map()
+  for (const c of candidates) {
+    for (const w of c.tokens || []) df.set(w, (df.get(w) || 0) + 1)
+  }
+  const total = Math.max(candidates.length, 1)
+  const weight = (w) => Math.log((total + 1) / ((df.get(w) || 0) + 1)) + 1
+  const weightSum = (tokens) => {
+    let sum = 0
+    for (const w of tokens || []) sum += weight(w)
+    return sum
+  }
+  const rareDfCeiling = Math.max(2, Math.floor(total * 0.025))
+
+  return function compareWeightedTitles(a, b) {
+    const union = new Set([...(a.tokens || []), ...(b.tokens || [])])
+    let unionWeight = 0
+    let intersectionWeight = 0
+    let rareIntersectionWeight = 0
+    for (const w of union) {
+      const wt = weight(w)
+      unionWeight += wt
+      if (a.tokens.has(w) && b.tokens.has(w)) {
+        intersectionWeight += wt
+        if ((df.get(w) || 0) <= rareDfCeiling) rareIntersectionWeight += wt
+      }
+    }
+    if (unionWeight <= 0 || intersectionWeight <= 0) return { score: 0, rareIntersectionWeight }
+    const aWeight = weightSum(a.tokens)
+    const bWeight = weightSum(b.tokens)
+    const jaccard = intersectionWeight / unionWeight
+    const containment = intersectionWeight / Math.max(Math.min(aWeight, bWeight), 0.000001)
+    return {
+      score: Math.max(jaccard, containment * 0.9),
+      rareIntersectionWeight,
+    }
+  }
+}
+
 function parsePolymarketYesPrice(market) {
   try {
     const prices =
@@ -2244,12 +2466,89 @@ function parsePolymarketYesPrice(market) {
   return null
 }
 
+function parsePolymarketOrderbook(market) {
+  const bestBid = Number(market?.bestBid)
+  const bestAsk = Number(market?.bestAsk)
+  const acceptingOrders =
+    market?.acceptingOrders !== false && market?.active !== false && market?.enableOrderBook !== false
+  const rawSpread = Number(market?.spread)
+  const spread =
+    Number.isFinite(rawSpread) && rawSpread >= 0
+      ? rawSpread
+      : Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestAsk >= bestBid
+        ? bestAsk - bestBid
+        : null
+  const spreadBps = spread !== null ? Math.round(spread * 10_000) : null
+  const hasValidQuotes =
+    acceptingOrders &&
+    Number.isFinite(bestBid) &&
+    Number.isFinite(bestAsk) &&
+    bestBid >= 0.03 &&
+    bestAsk <= 0.97 &&
+    bestAsk > bestBid
+  return {
+    acceptingOrders,
+    bestBid: Number.isFinite(bestBid) ? bestBid : null,
+    bestAsk: Number.isFinite(bestAsk) ? bestAsk : null,
+    midYesProb:
+      Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestAsk > bestBid
+        ? (bestBid + bestAsk) / 2
+        : null,
+    spreadBps,
+    hasValidQuotes,
+    hasRealisticMarketMakingSpread:
+      hasValidQuotes && spreadBps !== null && spreadBps >= 50 && spreadBps <= 1500,
+  }
+}
+
+function polymarketEventUrl(slug) {
+  return slug ? `https://polymarket.com/event/${encodeURIComponent(slug)}` : 'https://polymarket.com'
+}
+
+function kalshiMarketUrl(ticker) {
+  return ticker ? `https://kalshi.com/markets/${encodeURIComponent(ticker)}` : 'https://kalshi.com/markets'
+}
+
+function toUnitIntervalPrice(primary, legacyCents) {
+  const direct = Number(primary)
+  if (Number.isFinite(direct)) return direct
+  const cents = Number(legacyCents)
+  if (Number.isFinite(cents)) return cents / 100
+  return NaN
+}
+
+function isTradableQuoteBidAsk(bid, ask) {
+  return (
+    Number.isFinite(bid) &&
+    Number.isFinite(ask) &&
+    bid >= 0.03 &&
+    ask <= 0.97 &&
+    ask > bid
+  )
+}
+
+function normalizeCrossVenueCandidate(base) {
+  return {
+    venue: base.venue,
+    title: String(base.title || ''),
+    eventTitle: String(base.eventTitle || base.title || ''),
+    ticker: base.ticker || null,
+    slug: base.slug || null,
+    url: base.url || null,
+    yesProb: base.yesProb,
+    volume24hUsd: Math.round(Number(base.volume24hUsd || 0)),
+    liquidityUsd: Math.round(Number(base.liquidityUsd || 0)),
+    tokens: tokenizeTitleWords(`${base.eventTitle || ''} ${base.title || ''}`),
+  }
+}
+
 /**
- * Pure offline-testable prediction market arbitrage & spread aggregator (`Polymarket` + `Kalshi`).
+ * Pure offline-testable prediction market arbitrage & spread aggregator (`Polymarket` + `Kalshi` + `Manifold`).
  */
 export function buildPredictionArbScan({
   polymarketEvents = [],
   kalshiEvents = [],
+  manifoldMarkets = [],
   query = '',
   minVolume24hUsd = 5000,
   minLiquidityUsd = 2000,
@@ -2273,15 +2572,18 @@ export function buildPredictionArbScan({
     const markets = Array.isArray(ev?.markets) ? ev.markets : []
     const evMatchesQuery =
       !qLower || evTitle.toLowerCase().includes(qLower) || evSlug.toLowerCase().includes(qLower)
+    const evUrl = polymarketEventUrl(evSlug)
 
-    // 1. Multi-outcome Dutch-book sum deviation (negRisk mutually exclusive events)
+    // 1. Multi-outcome Dutch-book sum deviation (negRisk mutually exclusive events).
+    // Non-orderbook / stopped markets are excluded so resolved CS2-style resting ghosts cannot poison the sum.
     if (ev?.negRisk && markets.length >= 2 && evVol24 >= minVol && evMatchesQuery) {
       let sumYes = 0
       let validCount = 0
       for (const m of markets) {
-        if (m?.closed) continue
-        const p = parsePolymarketYesPrice(m)
-        if (p !== null) {
+        const ob = parsePolymarketOrderbook(m)
+        if (m?.closed || !ob.acceptingOrders) continue
+        const p = ob.hasValidQuotes && ob.midYesProb !== null ? ob.midYesProb : parsePolymarketYesPrice(m)
+        if (p !== null && p > 0 && p < 1) {
           sumYes += p
           validCount += 1
         }
@@ -2299,11 +2601,13 @@ export function buildPredictionArbScan({
             venue: 'polymarket',
             title: evTitle,
             slug: evSlug,
+            url: evUrl,
             outcomesCount: validCount,
             sumYesProb: Math.round(sumYes * 10_000) / 10_000,
             deviationBps,
             edgePct: Math.round(Math.abs(1 - sumYes) * 10_000) / 100,
             action,
+            actionLabel: action === 'underround_buy_all_yes' ? 'BUY ALL YES' : 'FADE / SELL OVERPRICED SLATE',
             volume24hUsd: Math.round(evVol24),
           })
         }
@@ -2321,89 +2625,162 @@ export function buildPredictionArbScan({
         slug.toLowerCase().includes(qLower)
       if (!matchesQ) continue
 
-      const yesProb = parsePolymarketYesPrice(m)
+      const ob = parsePolymarketOrderbook(m)
+      const fallbackYesProb = parsePolymarketYesPrice(m)
+      const yesProb = ob.hasValidQuotes && ob.midYesProb !== null ? ob.midYesProb : fallbackYesProb
       if (yesProb === null) continue
       const vol24 = Number(m?.volume24hr ?? evVol24 ?? 0)
       const liqUsd = Number(m?.liquidityNum ?? ev?.liquidity ?? 0)
-      const rawSpread = Number(m?.spread)
-      const spreadBps = Number.isFinite(rawSpread) && rawSpread >= 0 ? Math.round(rawSpread * 10_000) : null
+      const marketUrl = polymarketEventUrl(slug || evSlug)
 
       if (vol24 >= minVol && liqUsd >= minLiq) {
-        if (spreadBps !== null && spreadBps >= 50 && yesProb >= 0.05 && yesProb <= 0.95) {
+        if (ob.hasRealisticMarketMakingSpread) {
           wideSpreadOpportunities.push({
             venue: 'polymarket',
             question,
             slug,
+            url: marketUrl,
             yesProb: Math.round(yesProb * 10_000) / 10_000,
-            spreadBps,
+            bestBid: ob.bestBid,
+            bestAsk: ob.bestAsk,
+            spreadBps: ob.spreadBps,
             liquidityUsd: Math.round(liqUsd),
             volume24hUsd: Math.round(vol24),
           })
         }
-        binaryCandidates.push({
-          title: question,
-          eventTitle: evTitle,
-          slug,
-          yesProb,
-          volume24hUsd: Math.round(vol24),
-          tokens: tokenizeTitleWords(`${evTitle} ${question}`),
-        })
+        binaryCandidates.push(
+          normalizeCrossVenueCandidate({
+            venue: 'polymarket',
+            title: question,
+            eventTitle: evTitle,
+            slug,
+            url: marketUrl,
+            yesProb,
+            volume24hUsd: vol24,
+            liquidityUsd: liqUsd,
+          })
+        )
       }
 
       if (vol24 > 0) {
         topMarkets.push({
           venue: 'polymarket',
           question,
+          url: marketUrl,
           yesProb: Math.round(yesProb * 10_000) / 10_000,
-          spreadBps,
+          spreadBps: ob.spreadBps,
           volume24hUsd: Math.round(vol24),
         })
       }
     }
   }
 
-  // 2. Match Polymarket binary markets against Kalshi open markets
+  // 2. Normalize Kalshi markets. Both nested event responses and direct /markets rows are supported.
   const kalshiCandidates = []
-  for (const kev of kalshiEvents || []) {
-    const kevTitle = String(kev?.title || '')
-    for (const km of kev?.markets || []) {
-      const kmTitle = String(km?.title || kevTitle)
-      const yesBid = Number(km?.yes_bid_dollars ?? (km?.yes_bid != null ? km.yes_bid / 100 : NaN))
-      const yesAsk = Number(km?.yes_ask_dollars ?? (km?.yes_ask != null ? km.yes_ask / 100 : NaN))
-      if (!Number.isFinite(yesBid) || !Number.isFinite(yesAsk) || yesAsk <= 0) continue
-      const yesMid = (yesBid + yesAsk) / 2
-      kalshiCandidates.push({
+  const pushKalshiMarket = (km, kevTitle = '') => {
+    const kmTitle = String(km?.title || km?.yes_sub_title || kevTitle)
+    if (!kmTitle) return
+    if (qLower && !kmTitle.toLowerCase().includes(qLower) && !String(kevTitle).toLowerCase().includes(qLower)) return
+    const yesBid = toUnitIntervalPrice(km?.yes_bid_dollars, km?.yes_bid)
+    const yesAsk = toUnitIntervalPrice(km?.yes_ask_dollars, km?.yes_ask)
+    if (!isTradableQuoteBidAsk(yesBid, yesAsk)) return
+    const yesMid = (yesBid + yesAsk) / 2
+    const volume24h = Number(km?.volume_24h_fp ?? km?.volume_24h ?? km?.volume24h ?? 0)
+    kalshiCandidates.push(
+      normalizeCrossVenueCandidate({
+        venue: 'kalshi',
         ticker: km.ticker,
         title: kmTitle,
-        eventTitle: kevTitle,
-        yesMid,
-        tokens: tokenizeTitleWords(`${kevTitle} ${kmTitle}`),
+        eventTitle: kevTitle || kmTitle,
+        url: kalshiMarketUrl(km.ticker),
+        yesProb: yesMid,
+        volume24hUsd: volume24h,
+        liquidityUsd: Number(km?.open_interest_fp ?? km?.liquidity ?? 0),
       })
+    )
+  }
+  for (const kev of kalshiEvents || []) {
+    const kevTitle = String(kev?.title || '')
+    if (Array.isArray(kev?.markets)) {
+      for (const km of kev.markets) pushKalshiMarket(km, kevTitle)
+    } else if (kev?.ticker) {
+      pushKalshiMarket(kev, kevTitle || kev?.event_ticker || '')
     }
   }
 
+  // 3. Normalize Manifold binary markets as a third live probability venue.
+  const manifoldCandidates = []
+  for (const mm of manifoldMarkets || []) {
+    const title = String(mm?.question || '')
+    if (!title) continue
+    if (qLower && !title.toLowerCase().includes(qLower) && !String(mm?.slug || '').toLowerCase().includes(qLower)) continue
+    if (String(mm?.outcomeType || '').toUpperCase() !== 'BINARY' || mm?.isResolved) continue
+    const prob = Number(mm?.probability)
+    if (!Number.isFinite(prob) || prob <= 0 || prob >= 1) continue
+    manifoldCandidates.push(
+      normalizeCrossVenueCandidate({
+        venue: 'manifold',
+        title,
+        eventTitle: title,
+        slug: mm.slug,
+        url: mm.url || (mm.slug ? `https://manifold.markets/${mm.creatorUsername || 'Manifold'}/${mm.slug}` : 'https://manifold.markets'),
+        yesProb: prob,
+        volume24hUsd: Number(mm?.volume24Hours || 0),
+        liquidityUsd: Number(mm?.totalLiquidity || 0),
+      })
+    )
+  }
+
+  // 4. Match similar binary questions across all distinct venue pairs. DF-weighted token
+  // similarity suppresses generic shared wording ("win the 2028 presidential election")
+  // while numeric/polarity guards prevent inverse or different-strike contracts from
+  // being displayed as arbitrage.
+  const allCandidates = [...binaryCandidates, ...kalshiCandidates, ...manifoldCandidates]
+  const compareTitles = buildWeightedTitleComparator(allCandidates)
   const crossVenueMatches = []
-  for (const pm of binaryCandidates) {
-    let bestKm = null
-    let bestSim = 0
-    for (const km of kalshiCandidates) {
-      const sim = jaccardWords(pm.tokens, km.tokens)
-      if (sim > bestSim) {
-        bestSim = sim
-        bestKm = km
-      }
-    }
-    if (bestKm && bestSim >= 0.45) {
-      const diffBps = Math.round((pm.yesProb - bestKm.yesMid) * 10_000)
+  for (let i = 0; i < allCandidates.length; i++) {
+    for (let j = i + 1; j < allCandidates.length; j++) {
+      const a = allCandidates[i]
+      const b = allCandidates[j]
+      if (!a || !b || a.venue === b.venue) continue
+      if (hasNumericMismatch(a.title, b.title) || hasInvertedMeaning(a.tokens, b.tokens)) continue
+      const weighted = compareTitles(a, b)
+      const sim = weighted.score
+      if (sim < 0.68) continue
+      if (sim < 0.9 && weighted.rareIntersectionWeight <= 0) continue
+      const diffBps = Math.round((a.yesProb - b.yesProb) * 10_000)
+      const lower = diffBps > 0 ? b : a
+      const higher = diffBps > 0 ? a : b
+      const pm = a.venue === 'polymarket' ? a : b.venue === 'polymarket' ? b : null
+      const km = a.venue === 'kalshi' ? a : b.venue === 'kalshi' ? b : null
       crossVenueMatches.push({
-        similarity: Math.round(bestSim * 1000) / 1000,
-        polymarketQuestion: pm.title,
-        polymarketYesProb: Math.round(pm.yesProb * 10_000) / 10_000,
-        kalshiTicker: bestKm.ticker,
-        kalshiTitle: bestKm.title,
-        kalshiYesMid: Math.round(bestKm.yesMid * 10_000) / 10_000,
+        similarity: Math.round(sim * 1000) / 1000,
+        venueA: a.venue,
+        venueB: b.venue,
+        marketA: a.title,
+        marketB: b.title,
+        yesProbA: Math.round(a.yesProb * 10_000) / 10_000,
+        yesProbB: Math.round(b.yesProb * 10_000) / 10_000,
+        urlA: a.url,
+        urlB: b.url,
         crossVenueEdgeBps: Math.abs(diffBps),
-        buyLowerVenue: diffBps > 0 ? 'kalshi_yes' : diffBps < 0 ? 'polymarket_yes' : 'parity',
+        buyLowerVenue: diffBps === 0 ? 'parity' : `${lower.venue}_yes`,
+        detail: `${lower.venue} YES ${(lower.yesProb * 100).toFixed(1)}% vs ${higher.venue} YES ${(higher.yesProb * 100).toFixed(1)}%`,
+        ...(pm
+          ? {
+              polymarketQuestion: pm.title,
+              polymarketYesProb: Math.round(pm.yesProb * 10_000) / 10_000,
+              polymarketUrl: pm.url,
+            }
+          : {}),
+        ...(km
+          ? {
+              kalshiTicker: km.ticker,
+              kalshiTitle: km.title,
+              kalshiYesMid: Math.round(km.yesProb * 10_000) / 10_000,
+              kalshiUrl: km.url,
+            }
+          : {}),
       })
     }
   }
@@ -2417,6 +2794,8 @@ export function buildPredictionArbScan({
     query: query || null,
     scannedPolymarketEvents: (polymarketEvents || []).length,
     scannedKalshiEvents: (kalshiEvents || []).length,
+    scannedKalshiMarkets: (kalshiEvents || []).length,
+    scannedManifoldMarkets: (manifoldMarkets || []).length,
     multiOutcomeArbs: multiOutcomeArbs.slice(0, maxItems),
     crossVenueMatches: crossVenueMatches.slice(0, maxItems),
     wideSpreadOpportunities: wideSpreadOpportunities.slice(0, maxItems),
@@ -2426,38 +2805,74 @@ export function buildPredictionArbScan({
   }
 }
 
+async function fetchKalshiOpenMarkets({ maxPages = 4, pageLimit = 200 } = {}) {
+  const markets = []
+  let cursor = ''
+  for (let page = 0; page < maxPages; page++) {
+    const qs = new URLSearchParams({ status: 'open', limit: String(pageLimit) })
+    if (cursor) qs.set('cursor', cursor)
+    const r = await fetch(`https://api.elections.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+      },
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!r.ok) throw new Error(`Kalshi HTTP ${r.status}`)
+    const data = await r.json()
+    const batch = Array.isArray(data?.markets) ? data.markets : []
+    markets.push(...batch)
+    cursor = String(data?.cursor || '')
+    if (!cursor || batch.length === 0) break
+  }
+  return markets
+}
+
 /**
- * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API.
+ * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API + Manifold Markets.
  */
 export async function fetchPredictionArbScan(input = {}) {
-  const [pmRes, kaRes] = await Promise.all([
+  const [pmRes, kaRes, mfRes] = await Promise.all([
     timedSource('polymarket', async () => {
       const r = await fetch(
         'https://gamma-api.polymarket.com/events?active=true&closed=false&limit=40&order=volume24hr&ascending=false',
-        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
+        {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+          },
+          signal: AbortSignal.timeout(10_000),
+        }
       )
       if (!r.ok) throw new Error(`Polymarket HTTP ${r.status}`)
       const data = await r.json()
       return Array.isArray(data) ? data : []
     }),
-    timedSource('kalshi', async () => {
-      const r = await fetch(
-        'https://api.elections.kalshi.com/trade-api/v2/events?limit=40&status=open&with_nested_markets=true',
-        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
-      )
-      if (!r.ok) throw new Error(`Kalshi HTTP ${r.status}`)
+    timedSource('kalshi', async () => fetchKalshiOpenMarkets({ maxPages: 4, pageLimit: 200 })),
+    timedSource('manifold', async () => {
+      const r = await fetch('https://api.manifold.markets/v0/search-markets?sort=24-hour-vol&filter=open&contractType=BINARY&limit=100&term=', {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+        },
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!r.ok) throw new Error(`Manifold HTTP ${r.status}`)
       const data = await r.json()
-      return Array.isArray(data?.events) ? data.events : []
+      const rows = Array.isArray(data) ? data : []
+      rows.sort((a, b) => Number(b?.volume24Hours || 0) - Number(a?.volume24Hours || 0))
+      return rows
     }),
   ])
 
-  if (!pmRes.ok && !kaRes.ok) {
-    throw new Error(`Prediction venues unreachable: ${pmRes.error}; ${kaRes.error}`)
+  if (!pmRes.ok && !kaRes.ok && !mfRes.ok) {
+    throw new Error(`Prediction venues unreachable: ${pmRes.error}; ${kaRes.error}; ${mfRes.error}`)
   }
 
   return buildPredictionArbScan({
     polymarketEvents: pmRes.ok ? pmRes.data : [],
     kalshiEvents: kaRes.ok ? kaRes.data : [],
+    manifoldMarkets: mfRes.ok ? mfRes.data : [],
     query: String(input.q || input.query || '').trim(),
     minVolume24hUsd: input.minVolume24hUsd ?? 5000,
     minLiquidityUsd: input.minLiquidityUsd ?? 2000,
@@ -2465,6 +2880,7 @@ export async function fetchPredictionArbScan(input = {}) {
     sources: [
       { name: pmRes.name, ok: pmRes.ok, ms: pmRes.ms, ...(pmRes.ok ? {} : { error: pmRes.error }) },
       { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kaRes.ok ? {} : { error: kaRes.error }) },
+      { name: mfRes.name, ok: mfRes.ok, ms: mfRes.ms, ...(mfRes.ok ? {} : { error: mfRes.error }) },
     ],
   })
 }

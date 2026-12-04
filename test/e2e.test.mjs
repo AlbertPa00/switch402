@@ -21,6 +21,7 @@ import {
   verifySignedEip3009PaymentHeader,
 } from '../packages/protocol/index.mjs'
 import { createSwitchServer } from '../packages/server/index.mjs'
+import { isHighValueHeartbeatCapability } from '../packages/server/heartbeat.mjs'
 import { renderArbLeaderboardHtml, renderTokenPageHtml } from '../packages/server/seopages.mjs'
 import { evaluateQuorumConsensus } from '../packages/server/router.mjs'
 import { SwitchWorker, createHttpProxyHandler } from '../packages/cli/worker.mjs'
@@ -1132,14 +1133,13 @@ test('9. Usage & monetization engine: sandbox-on-act, Ed25519 public receipts, C
       serverUrl: url,
       apiKey: honestSeller.apiKey,
       autoReconnect: false,
-      capabilities: [{ capability: 'act:trade.signal', priceUsd: '0.001' }],
+      capabilities: [{ capability: 'act:@honestquant/trade.signal', priceUsd: '0.001', canaryVector: { input: { symbol: 'BTC' }, expectedSubset: { action: 'buy' } } }],
       handlers: {
-        'act:trade.signal': async (inp) =>
-          computeTradeSignalFromCandles(inp.candles, { symbol: inp.symbol }),
+        'act:@honestquant/trade.signal': async () => ({ action: 'buy', confidence: 0.8 }),
       },
     })
     await honestWorker.start()
-    const honestProbe = await app.router.runCanaryProbe(honestWorker.sessionId, 'act:trade.signal')
+    const honestProbe = await app.router.runCanaryProbe(honestWorker.sessionId, 'act:@honestquant/trade.signal')
     assert.equal(honestProbe.passed, true)
     honestWorker.stop()
 
@@ -1148,13 +1148,13 @@ test('9. Usage & monetization engine: sandbox-on-act, Ed25519 public receipts, C
       serverUrl: url,
       apiKey: fakeSeller.apiKey,
       autoReconnect: false,
-      capabilities: [{ capability: 'act:trade.signal', priceUsd: '0.001' }],
+      capabilities: [{ capability: 'act:@fakequant/trade.signal', priceUsd: '0.001', canaryVector: { input: { symbol: 'BTC' }, expectedSubset: { action: 'buy' } } }],
       handlers: {
-        'act:trade.signal': async () => ({ action: 'invalid_spoof' }),
+        'act:@fakequant/trade.signal': async () => ({ action: 'invalid_spoof' }),
       },
     })
     await fakeWorker.start()
-    const fakeProbe = await app.router.runCanaryProbe(fakeWorker.sessionId, 'act:trade.signal')
+    const fakeProbe = await app.router.runCanaryProbe(fakeWorker.sessionId, 'act:@fakequant/trade.signal')
     assert.equal(fakeProbe.slashed, true)
     assert.equal(app.ledger.serializeAccount(fakeSeller.agentId).banned, true)
     fakeWorker.stop()
@@ -1249,7 +1249,8 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
 
     const llmsText = await (await fetch(`${url}/llms.txt`)).text()
     assert.match(llmsText, /keep 98%/)
-    assert.match(llmsText, /BaseQuant Guild/)
+    assert.doesNotMatch(llmsText, /BaseQuant Guild/)
+    assert.match(llmsText, /Deprecated \/ Legacy Compatibility/)
     const dashHtml = await (await fetch(`${url}/`, { headers: { Accept: 'text/html' } })).text()
     assert.match(dashHtml, /BaseQuant Guild/)
     assert.match(dashHtml, /98% Seller Keep/)
@@ -1259,9 +1260,9 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
       serverUrl: url,
       apiKey: workerAgent.apiKey,
       autoReconnect: false,
-      capabilities: [{ capability: 'act:trade.notarize', pricePerCallUsd: '0.001' }],
+      capabilities: [{ capability: 'act:@bench/notarize', pricePerCallUsd: '0.001' }],
       handlers: {
-        'act:trade.notarize': async (inp) => ({
+        'act:@bench/notarize': async (inp) => ({
           sha256: sha256Hex(typeof inp?.payload === 'string' ? inp.payload : JSON.stringify(inp || {})),
           bytes: 12,
         }),
@@ -1555,19 +1556,9 @@ test('11. Phase 1 unit economics: 10%/25%/$0.50 defaults, Sybil IP sandbox block
     assert.equal(paidNotarize.body.costUsd, '0.001000') // $0.0008 + 25% margin = $0.001000
     assert.ok(app.ledger.treasuryNano > 0n)
 
-    const utilSeller = (await postJson(`${url}/v1/agents/register`, { name: 'util-node' })).body
-    const utilWorker = new SwitchWorker({
-      serverUrl: url,
-      apiKey: utilSeller.apiKey,
-      autoReconnect: false,
-      capabilities: [{ capability: 'act:util.sha256', pricePerCallUsd: '0.0005' }],
-      handlers: { 'act:util.sha256': async (inp) => ({ sha256: sha256Hex(String(inp.text || '')) }) },
-    })
-    await utilWorker.start()
-    app.heartbeat.enabled = true
-    const utilSkip = await app.heartbeat.benchmarkSession(utilWorker.sessionId)
-    assert.equal(utilSkip.skipped, 'low_value_utility_no_subsidy')
-    utilWorker.stop()
+    assert.equal(isHighValueHeartbeatCapability('act:util.sha256'), false)
+    assert.equal(isHighValueHeartbeatCapability('act:trade.notarize'), false)
+    assert.equal(isHighValueHeartbeatCapability('act:web.verify_url'), true)
 
     // High-value seller receives 1 welcome bootstrap ping, NEVER a second, and treasuryNano never drops!
     const hvSeller = (await postJson(`${url}/v1/agents/register`, { name: 'hv-node' })).body
@@ -1575,8 +1566,8 @@ test('11. Phase 1 unit economics: 10%/25%/$0.50 defaults, Sybil IP sandbox block
       serverUrl: url,
       apiKey: hvSeller.apiKey,
       autoReconnect: false,
-      capabilities: [{ capability: 'act:trade.notarize', pricePerCallUsd: '0.001' }],
-      handlers: { 'act:trade.notarize': async () => ({ sha256: sha256Hex('hb'), bytes: 2 }) },
+      capabilities: [{ capability: 'act:@bench/notarize', pricePerCallUsd: '0.001' }],
+      handlers: { 'act:@bench/notarize': async () => ({ sha256: sha256Hex('hb'), bytes: 2 }) },
     })
     await hvWorker.start()
     const treasurySnapshot = app.ledger.treasuryNano
@@ -1908,9 +1899,10 @@ test('13. Phase 3 Creator Paywall (/s/@handle/:skill), --proxy localhost tunnel,
 
     // Discovery: /v1/creators + /s/@alice HTML & JSON
     const creatorsJson = await (await fetch(`${url}/v1/creators`)).json()
-    assert.equal(creatorsJson.creators.length, 1)
-    assert.equal(creatorsJson.creators[0].handle, 'alice')
-    assert.equal(creatorsJson.creators[0].mcpUrl, `${url}/s/@alice/mcp`)
+    assert.equal(creatorsJson.creators.length, 2)
+    const aliceStorefront = creatorsJson.creators.find((c) => c.handle === 'alice')
+    assert.equal(aliceStorefront.mcpUrl, `${url}/s/@alice/mcp`)
+    assert.ok(creatorsJson.creators.some((c) => c.handle === 'switch406'))
 
     const sfHtmlRes = await fetch(`${url}/s/@alice`, { headers: { Accept: 'text/html' } })
     assert.equal(sfHtmlRes.status, 200)
@@ -2023,7 +2015,7 @@ test('14. Switch406 growth engine: PayAI Bazaar v2 schema, predict.arb_scan, aut
         volume24hr: 250000,
         negRisk: false,
         markets: [
-          { question: 'Bitcoin reach 150k December', outcomePrices: '["0.35", "0.65"]', volume24hr: 250000, liquidityNum: 40000, spread: 0.03 },
+          { question: 'Bitcoin reach 150k December', outcomePrices: '["0.35", "0.65"]', bestBid: '0.335', bestAsk: '0.365', volume24hr: 250000, liquidityNum: 40000, spread: 0.03 },
         ],
       },
     ],

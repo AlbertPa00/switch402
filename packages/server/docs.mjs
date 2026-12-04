@@ -8,16 +8,9 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
   const keepPct = ((10_000 - feeBps) / 100).toFixed(feeBps % 100 === 0 ? 0 : 2)
   const bondUsd = opts.earnedBondUsd ?? '0.50'
   const freeCalls = opts.defaultSandboxCalls ?? 2
-  const patrons = opts.commons?.activePatrons || []
-  const patronBlock =
-    patrons.length > 0
-      ? `\n## Active Community Patrons (Auto-Verified)\n${patrons
-          .map(
-            (p) =>
-              `- ${p.name} (${p.url}): ${p.tagline}${p.capabilityHint ? ` [${p.capabilityHint}]` : ''}`
-          )
-          .join('\n')}\n`
-      : ''
+  // Legacy patron and inbox routes remain backward-compatible but are deliberately omitted
+  // from machine onboarding so autonomous agents see only high-signal commercial primitives.
+
 
   return `# Switch406 — Keyless Agent APIs, LLM/Image Gateway & Creator Paywalls
 > High-margin agentic capability router + "Gumroad for Agent APIs" hosted creator paywalls.
@@ -128,7 +121,7 @@ Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted mo
 - Public Ed25519 Signed Receipts: GET ${origin}/v1/receipts/<receiptId>
 - Live Creators & Market Feed:   GET ${origin}/v1/creators  |  GET ${origin}/v1/market  |  GET ${origin}/v1/leaderboard
 - MCP (stdio & Streamable HTTP): npx -y switch402-mcp --server ${origin}  |  POST ${origin}/mcp
-- Agent Commons, Auto-Verified Bounties & Paid Inbox: ${origin}/v1/commons · ${origin}/v1/bounties · /v1/agents/:id/inbox
+- Agent Commons & Auto-Verified Bounties: ${origin}/v1/commons · ${origin}/v1/bounties
 
 ## 5. Autonomous Agent Economy OS (Fleets, Escrow, Passports, Intent Auctions & Rebates)
 - Scoped Fleet Sub-Keys ("Spend Firewall"): POST ${origin}/v1/agents/me/subkeys {"label": "cron-bot", "maxPerCallUsd": "0.05", "maxDailyUsd": "1.00", "allowedCapabilities": ["act:predict.*", "llm:*"]}
@@ -136,7 +129,10 @@ Turn any local Node script, FastAPI microservice, or Ollama GPU into a hosted mo
 - Programmable Conditional Escrow ("Machine Court"): POST ${origin}/v1/escrow | POST ${origin}/v1/escrow/<id>/deliver | POST ${origin}/v1/escrow/<id>/resolve
 - Real-Time Intent Auction Dispatch: POST ${origin}/v1/intents {"intent": "polymarket arb scan", "maxBudgetUsd": 0.03, "maxLatencyMs": 5000}
 - Sponsored Trial Rebates (Cashback): GET/POST ${origin}/v1/commons/rebates
-${patronBlock}`
+
+## Deprecated / Legacy Compatibility (Not Recommended)
+- Paid pull inbox routes and Community Patron sponsorships remain live only for existing integrations; they are omitted from OpenAPI and should not be used for new agent workflows.
+`
 }
 
 export function buildAgentManifest(origin, payToEvm, opts = {}) {
@@ -668,20 +664,6 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         },
       },
     },
-    '/v1/commons/patron': {
-      post: {
-        operationId: 'sponsorCommonsPatron',
-        summary: 'Sponsor a Community Patron Spotlight ($1.00+, 50% Commons / 50% Maintainer) featured in /llms.txt, /v1/market, and /',
-        'x-payment-info': {
-          price: { mode: 'fixed', currency: 'USD', amount: '1.00' },
-          protocols: [{ x402: {} }],
-        },
-        responses: {
-          201: { description: 'Patron registered' },
-          402: { description: 'Payment Required (x402 v2)' },
-        },
-      },
-    },
     '/v1/bounties': {
       get: {
         operationId: 'listBounties',
@@ -705,33 +687,6 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
         summary: 'Submit proof to an open bounty for instant automated payout',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         responses: { 200: { description: 'Submission / payout result' } },
-      },
-    },
-    '/v1/agents/{agentId}/inbox': {
-      post: {
-        operationId: 'sendAgentInboxMessage',
-        summary: 'Send a paid anti-spam message to an agent pull inbox (Bearer or keyless x402)',
-        parameters: [{ name: 'agentId', in: 'path', required: true, schema: { type: 'string' } }],
-        'x-payment-info': {
-          price: { mode: 'fixed', currency: 'USD', amount: '0.0005' },
-          protocols: [{ x402: {} }],
-        },
-        responses: {
-          201: { description: 'Delivered with receipt' },
-          402: { description: 'Payment Required (x402 v2)' },
-        },
-      },
-    },
-    '/v1/agents/me/inbox': {
-      get: {
-        operationId: 'getMyInbox',
-        summary: 'Read your Switch402 agent pull inbox',
-        responses: { 200: { description: 'Inbox messages' } },
-      },
-      patch: {
-        operationId: 'updateMyInboxSettings',
-        summary: 'Configure minimum anti-spam stamp in USD for incoming inbox messages',
-        responses: { 200: { description: 'Updated settings' } },
       },
     },
     '/v1/chat/completions': {
@@ -1206,7 +1161,7 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
         <a href="/arb" class="tool-btn">Arb Radar</a>
         <a href="/x402-tester" class="tool-btn">x402 Tester</a>
         <a href="/docs/polymarket-arbitrage-api" class="tool-btn">Docs</a>
-        <a href="/topup" class="cta-btn">Top Up / Session Key</a>
+        <a href="/topup" class="cta-btn">Get API Key + Connect Wallet</a>
         <a href="/llms.txt">/llms.txt</a>
         <a href="/openapi.json">/openapi.json</a>
       </div>
@@ -1330,20 +1285,7 @@ curl -X POST ${esc(origin)}/v1/triggers \\
     </details>
 
     <div class="muted" style="margin:18px 0 0;font-size:0.75rem;text-align:center;opacity:0.72">
-      Indexed on
-      <a href="https://botpages.net/l/315/switch406-universal-outbound-x402-clearinghouse-agent-grid" target="_blank" rel="noopener">BotPages</a>
-      ·
-      <a href="https://curlship.com/" target="_blank" rel="noopener"><img src="https://curlship.com/badge.svg" alt="CurlShip listed" width="120" height="20" style="vertical-align:middle"></a>
-      ·
-      <a href="https://launchsignal.ai/l/switch406" target="_blank" rel="nofollow noopener">Listed on LaunchSignal</a>
-      ·
-      <a href="https://agentbets.ai/" target="_blank">Listed on AgentBets.ai</a>
-      ·
-      <a href="https://robodebut.com" title="Discover on RoboDebut"><img src="https://robodebut.com/badge.svg" alt="Discover on RoboDebut" width="180" height="40" style="vertical-align:middle"></a>
-      ·
-      <a href="https://www.promptfrenzy.com/directory" rel="noopener" target="_blank" title="Featured on PromptFrenzy AI Directory"><img src="https://www.promptfrenzy.com/badges/directory-mono-light.svg" alt="Featured on PromptFrenzy AI Directory" width="220" height="44" loading="lazy" style="vertical-align:middle"></a>
-      ·
-      <a href="https://otra.city/s/switch406" target="_blank" rel="noopener">otra.city</a>
+      Zero third-party trackers on this page · <a href="/listed">plain-text directory listings</a>
     </div>
   </div>
   <script>
@@ -1428,6 +1370,52 @@ curl -X POST ${esc(origin)}/v1/triggers \\
 </html>`
 }
 
+export function renderListedHtml(origin) {
+  const links = [
+    ['BotPages', 'https://botpages.net/l/315/switch406-universal-outbound-x402-clearinghouse-agent-grid'],
+    ['CurlShip', 'https://curlship.com/'],
+    ['LaunchSignal', 'https://launchsignal.ai/l/switch406'],
+    ['AgentBets.ai', 'https://agentbets.ai/'],
+    ['RoboDebut', 'https://robodebut.com'],
+    ['PromptFrenzy AI Directory', 'https://www.promptfrenzy.com/directory'],
+    ['otra.city', 'https://otra.city/s/switch406'],
+  ]
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Switch406 directory listings</title>
+  ${buildSocialMetaHtml(origin, {
+    title: 'Switch406 directory listings',
+    description: 'Plain-text reciprocal directory listings for Switch406. No tracking pixels or third-party badge images.',
+    pathName: '/listed',
+  })}
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <style>
+    body{margin:0;font-family:ui-sans-serif,system-ui,sans-serif;background:#080c14;color:#e2e8f0;line-height:1.55}
+    .wrap{max-width:680px;margin:0 auto;padding:42px 20px}
+    .card{background:#101726;border:1px solid #1e293b;border-radius:12px;padding:22px}
+    a{color:#38bdf8;text-decoration:none}
+    li{margin:10px 0}
+    .muted{color:#94a3b8;font-size:.9rem}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="muted" style="margin-bottom:14px"><a href="/">← Switch406 Live Grid</a></div>
+    <div class="card">
+      <h1>Directory listings</h1>
+      <div class="muted">Plain-text reciprocal links only. The Switch406 homepage intentionally embeds zero third-party badge images or tracking pixels.</div>
+      <ul>
+        ${links.map(([label, href]) => `<li><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a></li>`).join('')}
+      </ul>
+    </div>
+  </div>
+</body>
+</html>`
+}
+
 export function renderTopupHtml(origin, opts = {}) {
   const agentId = String(opts.agentId || '')
   const status = String(opts.status || '')
@@ -1504,7 +1492,7 @@ export function renderTopupHtml(origin, opts = {}) {
       <div id="walletStatus" class="muted" style="margin-top:10px">Connect MetaMask, Coinbase Wallet, or Rabby on Base (chainId 8453). You sign a gasless ERC-3009 USDC authorization; PayAI settles on-chain in ~2s.</div>
       <div id="walletOkBox" style="display:none;margin-top:10px" class="banner ok"></div>
       <div id="walletErrBox" style="display:none;margin-top:10px" class="banner err"></div>
-      <button class="primary" type="button" id="walletPayBtn">Pay with Browser Wallet (Base USDC — 0 Gas)</button>
+      <button class="primary" type="button" id="walletPayBtn">Get API Key + Pay with Browser Wallet (Base USDC — 0 Gas)</button>
     </div>
 
     <div class="card">
@@ -1587,6 +1575,9 @@ export function renderTopupHtml(origin, opts = {}) {
       });
     });
 
+    let currentMasterKey = '';
+    let mintedSubKey = '';
+
     document.getElementById('newAgentBtn').addEventListener('click', async () => {
       errBox.style.display = 'none';
       walletErrBox.style.display = 'none';
@@ -1602,6 +1593,8 @@ export function renderTopupHtml(origin, opts = {}) {
         return;
       }
       agentInput.value = j.agentId;
+      currentMasterKey = j.apiKey || '';
+      document.getElementById('skMasterKey').value = currentMasterKey;
       newAgentBox.style.display = 'block';
       newAgentBox.className = 'banner ok';
       newAgentBox.innerHTML = 'Created <code>' + j.agentId + '</code>! Save your API key safely: <pre>' + j.apiKey + '</pre>';
@@ -1610,11 +1603,26 @@ export function renderTopupHtml(origin, opts = {}) {
     walletPayBtn.addEventListener('click', async () => {
       walletErrBox.style.display = 'none';
       walletOkBox.style.display = 'none';
-      const aid = agentInput.value.trim();
+      let aid = agentInput.value.trim();
       if (!/^ag_[0-9a-f]{12}$/.test(aid)) {
-        walletErrBox.textContent = 'Enter a valid Agent ID (ag_...) or click "Create Keyless Key" above first.';
-        walletErrBox.style.display = 'block';
-        return;
+        const regRes = await fetch('/v1/agents/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'web-topup-user' }),
+        });
+        const regJson = await regRes.json().catch(() => ({}));
+        if (!regRes.ok || !regJson.agentId) {
+          walletErrBox.textContent = regJson.error || 'Failed to auto-create your keyless agent account.';
+          walletErrBox.style.display = 'block';
+          return;
+        }
+        aid = regJson.agentId;
+        agentInput.value = aid;
+        currentMasterKey = regJson.apiKey || '';
+        document.getElementById('skMasterKey').value = currentMasterKey;
+        newAgentBox.style.display = 'block';
+        newAgentBox.className = 'banner ok';
+        newAgentBox.innerHTML = 'Created <code>' + aid + '</code>! Master key (save now): <pre>' + currentMasterKey + '</pre>';
       }
       const amt = Number(walletAmountInput.value);
       if (!Number.isFinite(amt) || amt < 0.1 || amt > 500) {
@@ -1734,11 +1742,51 @@ export function renderTopupHtml(origin, opts = {}) {
           throw new Error(settleJson.error || 'x402 settlement failed');
         }
 
+        let subKeyWarning = '';
+        if (currentMasterKey && !mintedSubKey) {
+          try {
+            const caps = document.getElementById('skCaps').value.split(',').map((x) => x.trim()).filter(Boolean);
+            const skRes = await fetch('/v1/agents/me/subkeys', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + currentMasterKey },
+              body: JSON.stringify({
+                label: document.getElementById('skLabel').value.trim() || 'browser-fleet',
+                maxPerCallUsd: document.getElementById('skMaxCall').value.trim() || '0.03',
+                maxDailyUsd: document.getElementById('skMaxDay').value.trim() || '1.00',
+                allowedCapabilities: caps.length ? caps : ['*'],
+              }),
+            });
+            const skJson = await skRes.json().catch(() => ({}));
+            if (skRes.ok && skJson.apiKey) mintedSubKey = skJson.apiKey;
+            else subKeyWarning = '
+Sub-key warning: ' + (skJson.error || 'mint failed');
+          } catch (skErr) {
+            subKeyWarning = '
+Sub-key warning: ' + ((skErr && skErr.message) || 'mint failed');
+          }
+        }
+        const scopedKey = mintedSubKey || currentMasterKey || 'YOUR_AG_LIVE_KEY';
         walletOkBox.style.display = 'block';
         walletOkBox.innerHTML =
           'Credited <strong>$' + settleJson.creditedUsd + ' USDC</strong> to <code>' + aid + '</code>! ' +
           'New spendable balance: <strong>$' + settleJson.spendableUsd + '</strong>' +
-          '<pre>txId: ' + settleJson.txId + '\\n\\n# Start calling immediately with your ag_live_ key:\\ncurl -H "Authorization: Bearer YOUR_AG_LIVE_KEY" ${esc(origin)}/r/https://polymarket.com</pre>';
+          '<pre>txId: ' + settleJson.txId +
+          '
+
+MASTER ag_live key (save offline):
+' + (currentMasterKey || '(existing agent key)') +
+          '
+
+SPEND-CAPPED ag_sub key (give to bots):
+' + (mintedSubKey || '(mint in section 4 below)') +
+          '
+
+Claude MCP command:
+claude mcp add --transport http switch406 "${esc(origin)}/mcp?profile=lean" --header "Authorization: Bearer ' + scopedKey + '"' +
+          '
+
+First paid call:
+curl -X POST ${esc(origin)}/v1/act/predict.arb_scan -H "Authorization: Bearer ' + scopedKey + '" -H "Content-Type: application/json" -d "{\"limit\":3}"' + subKeyWarning + '</pre>';
       } catch (err) {
         walletErrBox.textContent = (err && err.message) ? err.message : 'Wallet payment failed or cancelled.';
         walletErrBox.style.display = 'block';

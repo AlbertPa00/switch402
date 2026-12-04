@@ -23,6 +23,7 @@ import {
   buildOpenApiSpec,
   renderCreatorStorefrontHtml,
   renderDashboardHtml,
+  renderListedHtml,
   renderPaywallBuilderHtml,
   renderReceiptHtml,
   renderScanHtml,
@@ -35,6 +36,7 @@ import {
   renderDocsGuideHtml,
   renderTokenPageHtml,
 } from './seopages.mjs'
+import { buildAiWellKnownText, getStaticWellKnownText } from './wellknown.mjs'
 
 // 5-minute in-memory cache for the public SEO pages (keyed per token/page).
 const seoPageCache = new Map()
@@ -298,80 +300,20 @@ const SOCIAL_BOT_UA_RE =
   // 1. Discovery, Telemetry & Dashboard Routes
   if (method === 'POST' && (pathname === '/' || pathname === '/a2a')) {
     const body = await readJsonBody(req)
-    const rpcId = body && body.id !== undefined ? body.id : null
-    const rpcMethod = String(body?.method || '')
-    if (!body || (rpcMethod !== 'SendMessage' && rpcMethod !== 'message/send')) {
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: rpcId,
-        error: { code: -32601, message: 'Method not found. Only SendMessage is served.' },
-      })
-      return
-    }
-    const inbound = body.params?.message || {}
-    const contextId = inbound.contextId || inbound.context_id || `ctx-${Date.now()}`
-    const text = [
-      'Switch406 is a pay-per-call agent intelligence grid over x402 v2 Base USDC, Bearer balance, Stripe Card, and Lightning.',
-      'Flagship paid skills: predict.arb_scan ($0.020) for Polymarket/Kalshi arbitrage; chain.alpha_scan ($0.025) for token safety and DEX momentum; web.deep_extract ($0.015) for search plus Markdown extraction; oracle.quorum_verify ($0.025) for Byzantine quorum verification.',
-      `Machine onboarding: ${origin}/llms.txt · OpenAPI: ${origin}/openapi.json · MCP: ${origin}/mcp · free scanner: ${origin}/scan`,
-    ].join('\n')
-    sendJson(res, 200, {
-      jsonrpc: '2.0',
-      id: rpcId,
-      result: {
-        message: {
-          messageId: `a2a-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-          contextId,
-          role: 'ROLE_AGENT',
-          parts: [{ text }],
-          metadata: { agent: 'Switch406', openapi: `${origin}/openapi.json`, mcp: `${origin}/mcp` },
-        },
-      },
-    })
+    await handleA2aMessage(req, res, ctx, body, origin, clientIp)
     return
   }
 
-  if (method === 'GET' && pathname === '/1b9ae7d5e35b5c427f6acf70f5f375fd.txt') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' })
-    res.end('1b9ae7d5e35b5c427f6acf70f5f375fd')
-    return
-  }
-
-  if (method === 'GET' && pathname === '/.well-known/pebblelaunch-verify.txt') {
+  const staticWellKnownText = getStaticWellKnownText(pathname)
+  if (method === 'GET' && staticWellKnownText) {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
-    res.end('pebblelaunch-6Kmf4_TBtgycFYHwksDMwg')
-    return
-  }
-
-  if (method === 'GET' && pathname === '/.well-known/indieindex.txt') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
-    res.end('844fdaec42a213be83b638b285973b3e')
-    return
-  }
-
-  if (method === 'GET' && pathname === '/.well-known/agentpeering-verify') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
-    res.end('ap-verify-d5c6afb26f3c9e6033427b13ad5013fb')
-    return
-  }
-
-  if (method === 'GET' && pathname === '/.well-known/appside-mcp.txt') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
-    res.end('appside-mcp=0bad37e3ac5b1e270e75e3d6d5f5f05ee4d1ddb0cd3864c1cd48fcf626021879')
+    res.end(staticWellKnownText)
     return
   }
 
   if (method === 'GET' && pathname === '/.well-known/ai.txt') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
-    res.end([
-      'x402-endpoint: https://switch406.com/v1/act/web.search',
-      'x402-network: base',
-      'x402-asset: USDC',
-      'x402-price: 0.0064',
-      'x402-manifest: https://switch406.com/.well-known/x402.json',
-      'mcp-endpoint: https://switch406.com/mcp',
-      'agent-card: https://switch406.com/.well-known/agent-card.json',
-    ].join('\n'))
+    res.end(buildAiWellKnownText(origin, house))
     return
   }
 
@@ -383,6 +325,12 @@ const SOCIAL_BOT_UA_RE =
       'Cache-Control': 'public, max-age=86400',
     })
     res.end(png)
+    return
+  }
+
+  if (method === 'GET' && pathname === '/listed') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(renderListedHtml(origin))
     return
   }
 
@@ -3121,6 +3069,317 @@ export function switch406BotPaywall() {
     error: `Unknown route ${method} ${pathname}`,
     docs: `${origin}/llms.txt`,
   })
+}
+
+function extractA2aPromptText(message) {
+  if (!message || typeof message !== 'object') return ''
+  if (typeof message.text === 'string') return message.text.trim()
+  const parts = Array.isArray(message.parts) ? message.parts : []
+  return parts
+    .map((part) => {
+      if (typeof part === 'string') return part
+      if (typeof part?.text === 'string') return part.text
+      if (typeof part?.root?.text === 'string') return part.root.text
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+function classifyA2aPrompt(prompt) {
+  const text = String(prompt || '').trim()
+  const lower = text.toLowerCase()
+  if (/(polymarket|kalshi|manifold|arbitrage|\barb\b|prediction market|odds)/i.test(text)) {
+    return {
+      skill: 'predict.arb_scan',
+      input: { q: text.replace(/https?:\/\/\S+/g, '').slice(0, 180), limit: 5 },
+      summary: 'live Polymarket × Kalshi × Manifold arb scan',
+    }
+  }
+  const evmMatch = text.match(/0x[a-fA-F0-9]{40}/)
+  if (evmMatch) {
+    const chain = /solana/.test(lower) ? 'solana' : /ethereum/.test(lower) ? 'ethereum' : /arbitrum/.test(lower) ? 'arbitrum' : /bsc|binance/.test(lower) ? 'bsc' : 'base'
+    return {
+      skill: 'chain.alpha_scan',
+      input: { address: evmMatch[0], chain },
+      summary: 'multi-chain token safety and alpha scan',
+    }
+  }
+  const urlMatch = text.match(/https?:\/\/[^\s)"']+/)
+  if (urlMatch) {
+    return {
+      skill: 'web.fetch_markdown',
+      input: { url: urlMatch[0], maxChars: 6000 },
+      summary: 'SSRF-safe URL Markdown extraction',
+    }
+  }
+  return {
+    skill: 'web.deep_extract',
+    input: { q: text.slice(0, 380), maxPages: 2, maxCharsPerPage: 3000 },
+    summary: 'web research plus multi-page extraction',
+  }
+}
+
+async function getA2aTeaser(ctx, classification, clientIp) {
+  const cacheKey = `a2a:${classification.skill}:${sha256Hex(JSON.stringify(classification.input))}`
+  const cached = ctx.previewCache?.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) return cached.data
+
+  let data = {
+    mode: 'capability_preview',
+    skill: classification.skill,
+    summary: classification.summary,
+    note: 'Live teaser is cached briefly; paid execution returns the complete typed output and signed receipt.',
+  }
+  const allowLive = consumeIpRateWindow(ctx.publicFunnelLimits, `a2a:${clientIp}`, 30)
+  if (allowLive) {
+    try {
+      if (classification.skill === 'predict.arb_scan') {
+        const scan = await fetchPredictionArbScan({ q: classification.input.q, limit: 3 })
+        data = {
+          ...data,
+          live: true,
+          scannedPolymarketEvents: scan.scannedPolymarketEvents,
+          scannedKalshiMarkets: scan.scannedKalshiMarkets,
+          scannedManifoldMarkets: scan.scannedManifoldMarkets,
+          crossVenueMatches: (scan.crossVenueMatches || []).slice(0, 2),
+          multiOutcomeArbs: (scan.multiOutcomeArbs || []).slice(0, 2),
+          topEdge: scan.crossVenueMatches?.[0] || scan.multiOutcomeArbs?.[0] || null,
+        }
+      } else if (classification.skill === 'chain.alpha_scan') {
+        const report = await fetchAlphaScanReport(classification.input.address, classification.input.chain)
+        data = {
+          ...data,
+          live: true,
+          chain: report.chain,
+          address: report.address,
+          symbol: report.token?.symbol || null,
+          alphaVerdict: report.alphaVerdict || null,
+          safetyScore: report.safetyScore ?? null,
+          momentumScore: report.momentumScore ?? null,
+        }
+      }
+    } catch (err) {
+      data = { ...data, live: false, teaserError: String(err.message || err).slice(0, 180) }
+    }
+  } else {
+    data = { ...data, live: false, rateLimited: true }
+  }
+
+  if (ctx.previewCache) {
+    if (ctx.previewCache.size >= 100) {
+      const oldestKey = ctx.previewCache.keys().next().value
+      if (oldestKey) ctx.previewCache.delete(oldestKey)
+    }
+    ctx.previewCache.set(cacheKey, { expiresAt: Date.now() + 180_000, data })
+  }
+  return data
+}
+
+function a2aTextMessage(rpcId, contextId, text, metadata = {}) {
+  return {
+    jsonrpc: '2.0',
+    id: rpcId,
+    result: {
+      message: {
+        messageId: `a2a-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        contextId,
+        role: 'ROLE_AGENT',
+        parts: [{ text }],
+        metadata,
+      },
+    },
+  }
+}
+
+async function handleA2aMessage(req, res, ctx, body, origin, clientIp) {
+  const { ledger, house, router, payments, commons } = ctx
+  const rpcId = body && body.id !== undefined ? body.id : null
+  const rpcMethod = String(body?.method || '')
+  if (!body || (rpcMethod !== 'SendMessage' && rpcMethod !== 'message/send')) {
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32601, message: 'Method not found. Only SendMessage / message/send is served.' },
+    })
+    return
+  }
+
+  const inbound = body.params?.message || {}
+  const contextId = inbound.contextId || inbound.context_id || `ctx-${Date.now()}`
+  const prompt = extractA2aPromptText(inbound)
+  if (!prompt) {
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32602, message: 'Message must include a text part.' },
+    })
+    return
+  }
+
+  const classification = classifyA2aPrompt(prompt)
+  const skill = classification.skill
+  const input = classification.input
+  const capability = `act:${skill}`
+  const reserveNano = router.estimateBuyerReserveNano(capability, input, Infinity)
+  const challengeNano = ((reserveNano + 999n) / 1000n) * 1000n
+  const challenge = payments.buildX402Challenge({
+    pathAndQuery: '/a2a',
+    name: `a2a_${skill}`,
+    method: 'POST',
+    description: `A2A execution: ${classification.summary}`,
+    requiredNano: challengeNano,
+    inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
+    inputExample: input,
+  })
+  const upgradeMetadata = {
+    x402: {
+      ...challenge.body,
+      nextStep: 'Re-send this exact A2A JSON-RPC message with the PAYMENT-SIGNATURE header to execute immediately.',
+      streamPass: {
+        endpoint: `${origin}/v1/sessions/x402?amountUsd=0.25`,
+        instructions: 'One Base USDC stream-pass payment returns sessionKey + X-Switch402-Session-Key for multiple low-latency calls.',
+      },
+      bearerAlternative: `${origin}/topup`,
+    },
+    classifiedSkill: skill,
+    canonicalEndpoint: `${origin}/v1/act/${skill}`,
+  }
+
+  const bearerAgent = authenticateBearer(req, ledger)
+  const paymentSig = req.headers['payment-signature'] || req.headers['x-payment']
+  if (!bearerAgent && !paymentSig) {
+    const teaser = await getA2aTeaser(ctx, classification, clientIp)
+    const teaserLine = teaser.topEdge
+      ? `Live teaser edge: ${JSON.stringify(teaser.topEdge).slice(0, 420)}`
+      : teaser.safetyScore != null
+        ? `Live teaser: ${teaser.symbol || 'token'} safetyScore=${teaser.safetyScore}, verdict=${teaser.alphaVerdict || 'n/a'}`
+        : `Ready to execute ${skill}; live teaser unavailable or rate-limited.`
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      result: {
+        message: {
+          messageId: `a2a-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          contextId,
+          role: 'ROLE_AGENT',
+          parts: [
+            {
+              text: [
+                `Switch406 classified your request as ${skill} (${classification.summary}).`,
+                teaserLine,
+                `Unauthenticated A2A calls receive a teaser only. Pay the attached x402 challenge or use a one-call stream pass, then re-send this message for full data + signed receipt.`,
+              ].join('\n'),
+            },
+            { data: { teaser, x402: upgradeMetadata.x402 } },
+          ],
+          metadata: {
+            agent: 'Switch406',
+            teaser,
+            ...upgradeMetadata,
+          },
+        },
+      },
+    })
+    return
+  }
+
+  if (paymentSig && !router.canFulfill(capability)) {
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32000, message: `${capability} is temporarily unavailable; payment was not settled.` },
+    })
+    return
+  }
+
+  const authResult = await resolveBuyerAndReserve({
+    req,
+    res,
+    ledger,
+    payments,
+    pathAndQuery: '/a2a',
+    capabilityName: `a2a_${skill}`,
+    method: 'POST',
+    description: `A2A execution: ${classification.summary}`,
+    reserveNano,
+    policyCapabilities: [capability],
+    inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
+    inputExample: input,
+  })
+  if (!authResult) return
+
+  const abortCtrl = createResponseAbortController(res)
+  try {
+    const out = await router.routeAct({
+      buyerId: authResult.buyerId,
+      reservationId: authResult.reservationId,
+      skill,
+      input,
+      signal: abortCtrl.signal,
+    })
+    const rebate = commons.applyCapabilityRebate({
+      capability,
+      buyerId: authResult.buyerId,
+      sellerId: out.provider,
+      settledGrossNano: out.settlement.grossNano,
+      isKeylessOmnibus: authResult.isKeylessOmnibus,
+    })
+    const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
+    const costUsd = nanoToUsd(out.settlement.grossNano, 6)
+    sendJson(
+      res,
+      200,
+      {
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: {
+          message: {
+            messageId: `a2a-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            contextId,
+            role: 'ROLE_AGENT',
+            parts: [
+              {
+                text: `Executed ${skill} on Switch406. Cost $${costUsd}; signed receipt ${receiptUrl}`,
+              },
+              { data: out.output },
+            ],
+            metadata: {
+              agent: 'Switch406',
+              skill,
+              capability,
+              mode: out.mode,
+              provider: out.provider,
+              receiptId: out.settlement.receiptId,
+              receiptUrl,
+              costUsd,
+              latencyMs: out.latencyMs,
+              ...(rebate ? { rebate } : {}),
+            },
+          },
+        },
+      },
+      {
+        'X-Switch402-Receipt': out.settlement.receiptId,
+        'X-Switch402-Receipt-Url': receiptUrl,
+        'X-Switch402-Mode': out.mode,
+        'X-Switch402-Provider': out.provider,
+        'X-Switch402-Cost-Usd': costUsd,
+        ...(authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}),
+      }
+    )
+  } catch (err) {
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32000, message: err.message || 'A2A execution failed' },
+    })
+  } finally {
+    if (authResult.isKeylessOmnibus) {
+      ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+    }
+  }
 }
 
 function createResponseAbortController(res) {
