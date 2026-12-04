@@ -2818,17 +2818,11 @@ async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 100 } = {}) {
       },
       signal: AbortSignal.timeout(8_000),
     })
-    if (r.status === 429) {
-      await new Promise((resolve) => setTimeout(resolve, 750))
-      r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
-        },
-        signal: AbortSignal.timeout(8_000),
-      })
+    if (!r.ok) {
+      const err = new Error(`Kalshi HTTP ${r.status}`)
+      err.status = r.status
+      throw err
     }
-    if (!r.ok) throw new Error(`Kalshi HTTP ${r.status}`)
     const data = await r.json()
     const batch = Array.isArray(data?.markets) ? data.markets : []
     markets.push(...batch)
@@ -2839,6 +2833,7 @@ async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 100 } = {}) {
 }
 
 let kalshiOpenMarketsCache = null
+let kalshiCooldownUntilMs = 0
 
 /**
  * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API + Manifold Markets.
@@ -2862,11 +2857,21 @@ export async function fetchPredictionArbScan(input = {}) {
       return Array.isArray(data) ? data : []
     }),
     timedSource('kalshi', async () => {
+      if (Date.now() < kalshiCooldownUntilMs) {
+        if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
+          kalshiStale = true
+          return kalshiOpenMarketsCache.markets
+        }
+        throw new Error('Kalshi HTTP 429 cooldown')
+      }
       try {
         const markets = await fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 100 })
         kalshiOpenMarketsCache = { markets, fetchedAtMs: Date.now() }
         return markets
       } catch (err) {
+        if (Number(err?.status) === 429 || /HTTP 429/.test(String(err?.message || ''))) {
+          kalshiCooldownUntilMs = Date.now() + 10 * 60_000
+        }
         if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
           kalshiStale = true
           return kalshiOpenMarketsCache.markets
