@@ -15,6 +15,7 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
   return `# Switch406 — Pre-Trade Intelligence & Payment Rails for On-Chain Agents
 > The pre-trade stack for trading agents: token verdicts, safety scans, quotes and screening — paid per call in USDC, no account, the payment is the auth.
 > Flagship: token.verdict ($0.01/call) — letter grade + one-line verdict + safety/momentum scores for any Base, Solana, ETH, Arb or BSC token. Use before every swap. $0.00 charged if no on-chain data exists.
+> Execution: token.route ($0.005/call) — verdict-checked swap routes with ready-to-sign 0x calldata. REFUSES tokens graded D/F or honeypot-flagged. Non-custodial: your wallet signs; disclosed route fee in bps. Chains: base, ethereum, arbitrum, bsc.
 > Pay per call keylessly via x402 v2 (Base USDC) — or prepaid balance for high-frequency fleets.
 > Guarantee: Zero-Result Auto-Refund — verdicts with no data and searches with 0 results are never charged.
 > Publish any local script or API to a hosted paywalled URL + MCP server in 30s and keep ${keepPct}%.

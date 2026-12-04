@@ -1700,6 +1700,38 @@ test('12. Phase 2 monetization: Alpha Scan/Deep Extract builders, Image Gen (+25
     assert.equal(ext.pagesExtracted, 1)
     assert.match(ext.combinedMarkdown, /## \[1\] Doc A/)
 
+    // 12C2. token.route validation + unconfigured-provider behavior
+    const noTaker = await postJson(
+      `${url}/v1/act/token.route`,
+      { address: `0x${'d'.repeat(40)}`, chain: 'base', sellAmount: '1000' },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.notEqual(noTaker.status, 200)
+
+    const badAmount = await postJson(
+      `${url}/v1/act/token.route`,
+      { address: `0x${'d'.repeat(40)}`, chain: 'base', sellAmount: '0', taker: `0x${'1'.repeat(40)}` },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.notEqual(badAmount.status, 200)
+
+    const solChain = await postJson(
+      `${url}/v1/act/token.route`,
+      { address: `0x${'d'.repeat(40)}`, chain: 'solana', sellAmount: '1000', taker: `0x${'1'.repeat(40)}` },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.notEqual(solChain.status, 200)
+    assert.match(JSON.stringify(solChain.body), /does not support chain/)
+
+    // server in this test has no 0x key configured -> honest 503 once validation passes
+    const noKey = await postJson(
+      `${url}/v1/act/token.route`,
+      { address: `0x${'d'.repeat(40)}`, chain: 'base', sellAmount: '1000', taker: `0x${'1'.repeat(40)}` },
+      { Authorization: `Bearer ${cardBuyer.apiKey}` }
+    )
+    assert.equal(noKey.status, 502)
+    assert.match(JSON.stringify(noKey.body), /not configured/)
+
     // 12D. Quorum Consensus Oracle across 3 independent P2P witnesses + split settlement + SSRF guard
     const ssrfQuorum = await postJson(
       `${url}/v1/act/oracle.quorum_verify`,
@@ -2881,7 +2913,7 @@ test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana
 
     // 18F. Lean MCP profile (10 tools) + Batch predict.arb_scan + Python SDK smoke check
     const leanMcp = await postJson(`${url}/mcp?profile=lean`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
-    assert.equal(leanMcp.body.result.tools.length, 7)
+    assert.equal(leanMcp.body.result.tools.length, 8)
     const leanNames = leanMcp.body.result.tools.map((t) => t.name)
     assert.ok(leanNames.includes('token_verdict'))
     assert.ok(leanNames.includes('proxy_x402'))

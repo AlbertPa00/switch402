@@ -82,6 +82,10 @@ export function createSwitchServer(opts = {}) {
     modelPricePerMillionUsd: opts.modelPricePerMillionUsd,
     searchFn: opts.searchFn,
     readerFn: opts.readerFn,
+    zeroXApiKey: opts.zeroXApiKey ?? process.env.ZEROX_API_KEY ?? '',
+    zeroXApiUrl: opts.zeroXApiUrl ?? process.env.ZEROX_API_URL ?? '',
+    swapFeeRecipient: opts.payToEvm ?? process.env.PAYTO_EVM ?? '',
+    routeFeeBps: opts.routeFeeBps ?? process.env.ROUTE_FEE_BPS ?? 25,
   })
 
   const router = new SellerRouter({
@@ -3972,6 +3976,24 @@ async function handleRemoteMcp(req, res, ctx) {
       },
     },
     {
+      name: 'token_route',
+      description:
+        'Verdict-checked swap route ($0.005/call): runs token verdict first, REFUSES D/F/honeypot tokens, then returns ready-to-sign 0x calldata. Non-custodial — your taker wallet signs. Disclosed route fee in bps. Chains: base, ethereum, arbitrum, bsc.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          address: { type: 'string', description: 'Token contract to BUY (0x...)' },
+          chain: { type: 'string', description: 'base (default), ethereum, arbitrum, or bsc' },
+          sellToken: { type: 'string', description: 'Token you pay with: "ETH" (default), "USDC", or 0x address' },
+          sellAmount: { type: 'string', description: 'Amount in sell-token base units (wei for ETH), decimal string' },
+          taker: { type: 'string', description: 'Your 0x wallet address that will sign' },
+          slippageBps: { type: 'number', description: 'Max slippage bps (default 100)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['address', 'sellAmount', 'taker'],
+      },
+    },
+    {
       name: 'alpha_scan',
       description:
         'Multi-chain pre-trade rug/honeypot, DEX velocity & holder concentration scan ($0.025/call across Base, Solana, ETH, Arb, BSC).',
@@ -4338,6 +4360,7 @@ async function handleRemoteMcp(req, res, ctx) {
   const mcpProfile = new URL(req.url || '/', origin).searchParams.get('profile') || 'default'
   const LEAN_MCP_TOOLS = new Set([
     'token_verdict',
+    'token_route',
     'alpha_scan',
     'act',
     'proxy_x402',
@@ -4796,6 +4819,22 @@ async function handleRemoteMcp(req, res, ctx) {
           await runActForMcpAgent(agent, 'token.verdict', {
             address: toolArgs.address,
             ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+          })
+        )
+      }
+
+      if (toolName === 'token_route') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'token.route', {
+            address: toolArgs.address,
+            sellAmount: toolArgs.sellAmount,
+            taker: toolArgs.taker,
+            ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+            ...(toolArgs.sellToken ? { sellToken: toolArgs.sellToken } : {}),
+            ...(toolArgs.slippageBps != null ? { slippageBps: toolArgs.slippageBps } : {}),
           })
         )
       }

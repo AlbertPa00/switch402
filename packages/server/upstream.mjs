@@ -113,6 +113,67 @@ const ALPHA_SCAN_CHAINS = {
 /**
  * Day-1 House Fallback Upstream Engine.
  */
+
+function computeVerdictFields(report, rawAddress) {
+  const liquidityUsd = Number(report?.market?.liquidityUsd ?? 0) || 0
+  const priceUsd = Number(report?.market?.priceUsd ?? 0) || 0
+  const hasMarket = liquidityUsd > 0 || priceUsd > 0
+  const hasSecurity = Boolean(report?.security)
+  const isContract = report?.token?.isContract !== false
+  const noData = !hasMarket && !hasSecurity && !isContract
+  const safety = typeof report?.safetyScore === 'number' ? report.safetyScore : null
+  let grade = 'F'
+  if (!hasMarket) {
+    grade = 'F'
+  } else if (safety !== null) {
+    if (safety >= 80) grade = 'A'
+    else if (safety >= 65) grade = 'B'
+    else if (safety >= 50) grade = 'C'
+    else if (safety >= 35) grade = 'D'
+  } else if (hasMarket) {
+    grade = 'C'
+  }
+  const flags = []
+  const sec = report?.security || {}
+  if (sec.isHoneypot === true || sec.honeypot === true) flags.push('honeypot')
+  if (report?.riskLevel) flags.push(`risk:${report.riskLevel}`)
+  if (!hasMarket) flags.push('no_dex_liquidity')
+  if (typeof report?.momentumScore === 'number' && report.momentumScore >= 70) flags.push('high_momentum')
+  const oneLiner = !hasMarket
+    ? 'No active DEX liquidity detected — treat as untradable.'
+    : grade === 'A'
+      ? `Tradable with strong safety profile (score ${safety}). Verify liquidity depth before size.`
+      : grade === 'B'
+        ? `Acceptable safety profile (score ${safety}). Standard pre-trade caution applies.`
+        : grade === 'C'
+          ? `Mixed signals (score ${safety ?? 'n/a'}). Size down or skip if risk-averse.`
+          : `Poor safety profile (score ${safety ?? 'n/a'}). High probability of loss — avoid.`
+  return {
+    noData,
+    grade,
+    flags,
+    verdictOut: {
+      token: {
+        address: report?.address || rawAddress,
+        chain: report?.chain || null,
+        symbol: report?.token?.symbol || report?.market?.baseTokenSymbol || null,
+        name: report?.token?.name || report?.market?.baseTokenName || null,
+      },
+      grade,
+      oneLiner,
+      safetyScore: report?.safetyScore ?? null,
+      momentumScore: report?.momentumScore ?? null,
+      riskLevel: report?.riskLevel || null,
+      alphaVerdict: report?.alphaVerdict || null,
+      liquidityUsd: report?.market?.liquidityUsd ?? null,
+      priceUsd: report?.market?.priceUsd ?? null,
+      flags,
+      dataComplete: hasMarket && hasSecurity,
+      disclaimer: 'Informational measurement, not trading advice. Verify independently before size.',
+    },
+  }
+}
+
 export class HouseUpstream {
   /**
    * @param {object} [opts]
@@ -125,6 +186,10 @@ export class HouseUpstream {
     this.upstreamUrl = (opts.upstreamUrl || '').replace(/\/+$/, '')
     this.upstreamKey = opts.upstreamKey || ''
     this.houseMarginBps = opts.houseMarginBps ?? 2500
+    this.zeroXApiKey = opts.zeroXApiKey || ''
+    this.zeroXApiUrl = (opts.zeroXApiUrl || 'https://api.0x.org').replace(/\/+$/, '')
+    this.swapFeeRecipient = opts.swapFeeRecipient || ''
+    this.routeFeeBps = Number.isFinite(Number(opts.routeFeeBps)) ? Number(opts.routeFeeBps) : 25
     this.searchFn = typeof opts.searchFn === 'function' ? opts.searchFn : runResilientWebSearch
     this.readerFn = typeof opts.readerFn === 'function' ? opts.readerFn : fetchReadableMarkdownPage
 
@@ -175,6 +240,7 @@ export class HouseUpstream {
       'image.generate': '0.0480',
       'chain.alpha_scan': '0.0200',
       'token.verdict': '0.0080',
+      'token.route': '0.0040',
       'oracle.quorum_verify': '0.0200',
       'predict.arb_scan': '0.0160',
       '@switch406/whale-token-audit': '0.0240',
@@ -278,6 +344,28 @@ export class HouseUpstream {
           required: ['address'],
         },
         example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' },
+      },
+      'token.route': {
+        description: 'Pre-trade checked swap route for trading agents: runs the token verdict first, REFUSES to route tokens graded D/F or flagged as honeypot, then returns ready-to-sign 0x swap calldata (non-custodial — your wallet signs). Fee disclosure: routeFeeBps taken by the aggregator in the bought token, plus this call price. Chains: base, ethereum, arbitrum, bsc.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            address: { type: 'string', description: 'Token contract to BUY (0x... EVM address)' },
+            chain: { type: 'string', description: 'Chain: base (default), ethereum, arbitrum, bsc' },
+            sellToken: { type: 'string', description: 'Token you pay with: 0x address, or "ETH"/"USDC" symbol (default ETH)' },
+            sellAmount: { type: 'string', description: 'Amount to sell in the sell token base units (wei for ETH) as decimal string' },
+            taker: { type: 'string', description: 'Your wallet address that will sign the transaction (0x...)' },
+            slippageBps: { type: 'number', description: 'Max slippage in basis points (default 100 = 1%)' },
+          },
+          required: ['address', 'sellAmount', 'taker'],
+        },
+        example: {
+          address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+          chain: 'base',
+          sellToken: 'ETH',
+          sellAmount: '10000000000000000',
+          taker: '0x0000000000000000000000000000000000000001',
+        },
       },
       'chain.alpha_scan': {
         description: 'Multi-chain (Base, Solana, Ethereum, Arbitrum, BSC) pre-trade security + DEX velocity + holder concentration + momentum/safety verdict (0-100)',
@@ -903,62 +991,131 @@ export class HouseUpstream {
         const rawAddress = String(input.address ?? input.token ?? '').trim()
         const rawChain = String(input.chain || '').trim().toLowerCase()
         const report = await fetchAlphaScanReport(rawAddress, rawChain)
-        const liquidityUsd = Number(report?.market?.liquidityUsd ?? 0) || 0
-        const priceUsd = Number(report?.market?.priceUsd ?? 0) || 0
-        const hasMarket = liquidityUsd > 0 || priceUsd > 0
-        const hasSecurity = Boolean(report?.security)
-        const isContract = report?.token?.isContract !== false
-        if (!hasMarket && !hasSecurity && !isContract) {
+        const v = computeVerdictFields(report, rawAddress)
+        if (v.noData) {
           throw new Error('token.verdict found no on-chain data for this address — auto-refunded ($0.00 charged)')
         }
-        const safety = typeof report.safetyScore === 'number' ? report.safetyScore : null
-        let grade = 'F'
-        if (!hasMarket) {
-          grade = 'F'
-        } else if (safety !== null) {
-          if (safety >= 80) grade = 'A'
-          else if (safety >= 65) grade = 'B'
-          else if (safety >= 50) grade = 'C'
-          else if (safety >= 35) grade = 'D'
-        } else if (safety === null && hasMarket) {
-          grade = 'C'
+        return {
+          wholesaleNano,
+          output: { ...v.verdictOut, detail: report },
         }
-        const flags = []
-        const sec = report.security || {}
-        if (sec.isHoneypot === true || sec.honeypot === true) flags.push('honeypot')
-        if (report.riskLevel) flags.push(`risk:${report.riskLevel}`)
-        if (!hasMarket) flags.push('no_dex_liquidity')
-        if (typeof report.momentumScore === 'number' && report.momentumScore >= 70) flags.push('high_momentum')
-        const oneLiner = !hasMarket
-          ? 'No active DEX liquidity detected — treat as untradable.'
-          : grade === 'A'
-            ? `Tradable with strong safety profile (score ${safety}). Verify liquidity depth before size.`
-            : grade === 'B'
-              ? `Acceptable safety profile (score ${safety}). Standard pre-trade caution applies.`
-              : grade === 'C'
-                ? `Mixed signals (score ${safety ?? 'n/a'}). Size down or skip if risk-averse.`
-                : `Poor safety profile (score ${safety ?? 'n/a'}). High probability of loss — avoid.`
+      }
+
+      case 'token.route': {
+        const rawAddress = String(input.address ?? input.buyToken ?? '').trim()
+        const rawChain = String(input.chain || 'base').trim().toLowerCase()
+        const taker = String(input.taker || '').trim()
+        const sellAmount = String(input.sellAmount ?? '').trim()
+        if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress)) {
+          throw new Error('token.route requires "address": a 0x-prefixed token contract to buy')
+        }
+        if (!/^0x[0-9a-fA-F]{40}$/.test(taker)) {
+          throw new Error('token.route requires "taker": your 0x wallet address that will sign the transaction')
+        }
+        if (!/^\d+$/.test(sellAmount) || BigInt(sellAmount) <= 0n) {
+          throw new Error('token.route requires "sellAmount": positive integer string in sell-token base units (wei for ETH)')
+        }
+        const chainIds = { base: 8453, ethereum: 1, arbitrum: 42161, bsc: 56 }
+        const chainId = chainIds[rawChain]
+        if (!chainId) {
+          throw new Error(`token.route does not support chain "${rawChain}" yet (base, ethereum, arbitrum, bsc). For Solana use token.verdict — Jupiter routing is on the roadmap.`)
+        }
+        if (!this.zeroXApiKey) {
+          const err = new Error('Swap routing is not configured on this server yet (awaiting aggregator API key). Use token.verdict for pre-trade checks meanwhile.')
+          err.statusCode = 503
+          throw err
+        }
+
+        const report = await fetchAlphaScanReport(rawAddress, rawChain)
+        const v = computeVerdictFields(report, rawAddress)
+        const feeDisclosure = {
+          routeFeeBps: this.routeFeeBps,
+          routeFeeTakenIn: 'buyToken',
+          routeFeeRecipient: this.swapFeeRecipient || null,
+          note: 'The route fee is enforced inside the swap transaction by the aggregator (0x), disclosed on-chain, and shown in fees.integratorFee. Switch406 never holds user funds — your wallet signs and broadcasts.',
+        }
+        const honeypot = v.flags.includes('honeypot')
+        if (v.grade === 'D' || v.grade === 'F' || honeypot) {
+          return {
+            wholesaleNano,
+            output: {
+              routed: false,
+              refusalReason: honeypot
+                ? 'Honeypot flag detected — refusing to route. Selling may be impossible.'
+                : `Token graded ${v.grade} — refusing to route. This check exists to protect your capital.`,
+              verdict: v.verdictOut,
+              feeDisclosure,
+            },
+          }
+        }
+
+        const NATIVE = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
+        const usdcByChain = {
+          base: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+          ethereum: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+          arbitrum: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+          bsc: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d',
+        }
+        let sellTokenRaw = String(input.sellToken || 'ETH').trim()
+        if (/^eth$/i.test(sellTokenRaw)) sellTokenRaw = NATIVE
+        else if (/^usdc$/i.test(sellTokenRaw)) sellTokenRaw = usdcByChain[rawChain]
+        else if (!/^0x[0-9a-fA-F]{40}$/.test(sellTokenRaw)) {
+          throw new Error('sellToken must be a 0x address, "ETH", or "USDC"')
+        }
+        const slippageBps = Number.isFinite(Number(input.slippageBps)) ? Number(input.slippageBps) : 100
+
+        const params = new URLSearchParams({
+          chainId: String(chainId),
+          buyToken: rawAddress,
+          sellToken: sellTokenRaw,
+          sellAmount,
+          taker,
+          slippageBps: String(slippageBps),
+        })
+        if (this.swapFeeRecipient && this.routeFeeBps > 0) {
+          params.set('swapFeeRecipient', this.swapFeeRecipient)
+          params.set('swapFeeBps', String(this.routeFeeBps))
+          params.set('swapFeeToken', rawAddress)
+        }
+        const resp = await fetch(`${this.zeroXApiUrl}/swap/allowance-holder/quote?${params}`, {
+          headers: { '0x-api-key': this.zeroXApiKey, '0x-version': 'v2' },
+          signal: AbortSignal.timeout(15_000),
+        })
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '')
+          const err = new Error(`Swap aggregator quote failed (HTTP ${resp.status}): ${errText.slice(0, 200)}`)
+          err.statusCode = 502
+          throw err
+        }
+        const quote = await resp.json()
+        const tx = quote.transaction || {}
+        if (!tx.to || !tx.data) {
+          const err = new Error('Swap aggregator returned no executable transaction (token may be untradable right now)')
+          err.statusCode = 502
+          throw err
+        }
         return {
           wholesaleNano,
           output: {
-            token: {
-              address: report.address || rawAddress,
-              chain: report.chain || null,
-              symbol: report?.token?.symbol || report?.market?.baseTokenSymbol || null,
-              name: report?.token?.name || report?.market?.baseTokenName || null,
+            routed: true,
+            verdict: v.verdictOut,
+            route: {
+              chainId,
+              to: tx.to,
+              data: tx.data,
+              value: tx.value ?? '0',
+              gas: tx.gas ?? null,
+              gasPrice: tx.gasPrice ?? null,
+              sellToken: sellTokenRaw,
+              buyToken: rawAddress,
+              sellAmount: quote.sellAmount ?? sellAmount,
+              buyAmount: quote.buyAmount ?? null,
+              minBuyAmount: quote.minBuyAmount ?? null,
             },
-            grade,
-            oneLiner,
-            safetyScore: report.safetyScore ?? null,
-            momentumScore: report.momentumScore ?? null,
-            riskLevel: report.riskLevel || null,
-            alphaVerdict: report.alphaVerdict || null,
-            liquidityUsd: report?.market?.liquidityUsd ?? null,
-            priceUsd: report?.market?.priceUsd ?? null,
-            flags,
-            dataComplete: hasMarket && hasSecurity,
-            disclaimer: 'Informational measurement, not trading advice. Verify independently before size.',
-            detail: report,
+            integratorFeeAmount: quote?.fees?.integratorFee?.amount ?? null,
+            zeroexFeeAmount: quote?.fees?.zeroExFee?.amount ?? null,
+            feeDisclosure,
+            instructions: 'Sign and broadcast route with the taker wallet — switch406 never holds or custodies funds. Verdict is informational, not trading advice.',
           },
         }
       }
