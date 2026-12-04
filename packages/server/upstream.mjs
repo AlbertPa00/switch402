@@ -2811,7 +2811,7 @@ async function fetchKalshiOpenMarkets({ maxPages = 4, pageLimit = 200 } = {}) {
   for (let page = 0; page < maxPages; page++) {
     const qs = new URLSearchParams({ status: 'open', limit: String(pageLimit) })
     if (cursor) qs.set('cursor', cursor)
-    const r = await fetch(`https://api.elections.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
+    const r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
       headers: {
         Accept: 'application/json',
         'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
