@@ -39,29 +39,9 @@ const CANONICAL_ORACLE_WITNESS_SCHEMAS = {
 // for internal quorum verification rather than buyer-facing P2P displacement.
 const ORACLE_ONLY_ACT_CAPABILITIES = new Set(['act:market.quote'])
 
-const FIRST_PARTY_RESERVED_ACT_CAPABILITIES = new Set([
-  'act:util.sha256',
-  'act:util.json_validate',
-  'act:util.markdown_clean',
-  'act:trade.notarize',
-  'act:trade.signal',
-  'act:web.fetch_markdown',
-  'act:web.search',
-  'act:web.deep_extract',
-  'act:chain.token_report',
-  'act:chain.alpha_scan',
-  'act:image.generate',
-  'act:oracle.quorum_verify',
-  'act:predict.arb_scan',
-])
 
 function isAllowedThirdPartyActCapability(capName) {
-  if (capName.startsWith('act:@')) return true
-  if (Object.prototype.hasOwnProperty.call(CANONICAL_ORACLE_WITNESS_SCHEMAS, capName)) return true
-  // Canonical first-party House/Cache skills cannot be squatted by external workers.
-  // Legacy custom act:* names remain valid during the creator-handle migration,
-  // but they can never displace the flagship endpoints above.
-  return !FIRST_PARTY_RESERVED_ACT_CAPABILITIES.has(capName)
+  return capName.startsWith('act:@') || Object.prototype.hasOwnProperty.call(CANONICAL_ORACLE_WITNESS_SCHEMAS, capName)
 }
 
 function sanitizePipelineDependencies(raw, selfCapability) {

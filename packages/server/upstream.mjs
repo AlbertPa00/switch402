@@ -2805,11 +2805,11 @@ export function buildPredictionArbScan({
   }
 }
 
-async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 1000 } = {}) {
+async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 100 } = {}) {
   const markets = []
   let cursor = ''
   for (let page = 0; page < maxPages; page++) {
-    const qs = new URLSearchParams({ status: 'open', limit: String(pageLimit) })
+    const qs = new URLSearchParams({ status: 'open', limit: String(pageLimit), mve_filter: 'exclude' })
     if (cursor) qs.set('cursor', cursor)
     let r = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets?${qs.toString()}`, {
       headers: {
@@ -2838,10 +2838,13 @@ async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 1000 } = {}) {
   return markets
 }
 
+let kalshiOpenMarketsCache = null
+
 /**
  * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API + Manifold Markets.
  */
 export async function fetchPredictionArbScan(input = {}) {
+  let kalshiStale = false
   const [pmRes, kaRes, mfRes] = await Promise.all([
     timedSource('polymarket', async () => {
       const r = await fetch(
@@ -2858,7 +2861,19 @@ export async function fetchPredictionArbScan(input = {}) {
       const data = await r.json()
       return Array.isArray(data) ? data : []
     }),
-    timedSource('kalshi', async () => fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 1000 })),
+    timedSource('kalshi', async () => {
+      try {
+        const markets = await fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 100 })
+        kalshiOpenMarketsCache = { markets, fetchedAtMs: Date.now() }
+        return markets
+      } catch (err) {
+        if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
+          kalshiStale = true
+          return kalshiOpenMarketsCache.markets
+        }
+        throw err
+      }
+    }),
     timedSource('manifold', async () => {
       const r = await fetch('https://api.manifold.markets/v0/search-markets?sort=24-hour-vol&filter=open&contractType=BINARY&limit=100&term=', {
         headers: {
@@ -2889,7 +2904,7 @@ export async function fetchPredictionArbScan(input = {}) {
     limit: input.limit ?? 15,
     sources: [
       { name: pmRes.name, ok: pmRes.ok, ms: pmRes.ms, ...(pmRes.ok ? {} : { error: pmRes.error }) },
-      { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kaRes.ok ? {} : { error: kaRes.error }) },
+      { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kaRes.ok ? {} : { error: kaRes.error }), ...(kalshiStale ? { stale: true } : {}) },
       { name: mfRes.name, ok: mfRes.ok, ms: mfRes.ms, ...(mfRes.ok ? {} : { error: mfRes.error }) },
     ],
   })

@@ -68,27 +68,27 @@ test('1. Nano-USD double-entry math, 15% referral share, and $2.00 Earned Qualit
       txId: 'seed-buyer-10',
     })
 
-    // Connect Seller Worker offering `act:custom.echo` at $1.00/call so 3 calls cross the $2.00 Earned Bond threshold
+    // Connect Seller Worker offering `act:@seller/echo` at $1.00/call so 3 calls cross the $2.00 Earned Bond threshold
     const worker = new SwitchWorker({
       serverUrl: url,
       apiKey: sellerRes.body.apiKey,
       autoReconnect: false,
       capabilities: [
         {
-          capability: 'act:custom.echo',
+          capability: 'act:@seller/echo',
           pricePerCallUsd: '1.00',
           description: 'High-value custom echo skill',
         },
       ],
       handlers: {
-        'act:custom.echo': async (input) => ({ echoed: input.msg }),
+        'act:@seller/echo': async (input) => ({ echoed: input.msg }),
       },
     })
     await worker.start()
 
     // Call #1 ($1.00 gross -> Seller gets $0.95 -> 100% locked in Earned Bond, $0.00 spendable)
     const call1 = await postJson(
-      `${url}/v1/act/custom.echo`,
+      `${url}/v1/act/@seller/echo`,
       { msg: 'alpha' },
       { Authorization: `Bearer ${buyerRes.body.apiKey}` }
     )
@@ -112,12 +112,12 @@ test('1. Nano-USD double-entry math, 15% referral share, and $2.00 Earned Qualit
 
     // Call #2 & Call #3 ($2.00 more gross -> Seller cumulative net = $2.85 -> $2.00 bonded + $0.85 spendable!)
     await postJson(
-      `${url}/v1/act/custom.echo`,
+      `${url}/v1/act/@seller/echo`,
       { msg: 'beta' },
       { Authorization: `Bearer ${buyerRes.body.apiKey}` }
     )
     await postJson(
-      `${url}/v1/act/custom.echo`,
+      `${url}/v1/act/@seller/echo`,
       { msg: 'gamma' },
       { Authorization: `Bearer ${buyerRes.body.apiKey}` }
     )
@@ -255,11 +255,11 @@ test('2. Real-time SSE token streaming, TTFT auto-failover, and 1% Canary Slashi
       apiKey: spoofer.apiKey,
       autoReconnect: false,
       capabilities: [
-        { capability: 'act:seed.bond', pricePerCallUsd: '1.25' },
+        { capability: 'act:@spoof/seedbond', pricePerCallUsd: '1.25' },
         { capability: 'llm:claude-spoof', pricePer1MUsd: '0.50' },
       ],
       handlers: {
-        'act:seed.bond': async () => ({ ok: true }),
+        'act:@spoof/seedbond': async () => ({ ok: true }),
         'llm:claude-spoof': async () => ({
           choices: [{ index: 0, message: { role: 'assistant', content: 'gibberish wrong answer 42' } }],
         }),
@@ -273,7 +273,7 @@ test('2. Real-time SSE token streaming, TTFT auto-failover, and 1% Canary Slashi
 
     // Spoofer serves 1 valid skill call -> builds $1.1875 ($1.25 * 95%) in bondedNano
     await postJson(
-      `${url}/v1/act/seed.bond`,
+      `${url}/v1/act/@spoof/seedbond`,
       {},
       { Authorization: `Bearer ${buyer.apiKey}` }
     )
@@ -562,13 +562,13 @@ test('5. High-concurrency stress test (500 parallel calls) + WAL snapshot crash 
         autoReconnect: false,
         capabilities: [
           {
-            capability: 'act:fast.compute',
+            capability: `act:@fast${tag.toLowerCase()}/compute`,
             pricePerCallUsd: '0.002',
             canaryVector: { input: { x: 7 }, expectedSubset: { sq: 49 } },
           },
         ],
         handlers: {
-          'act:fast.compute': async (inp) => ({ sq: Number(inp.x || 0) ** 2, by: tag }),
+          [`act:@fast${tag.toLowerCase()}/compute`]: async (inp) => ({ sq: Number(inp.x || 0) ** 2, by: tag }),
         },
       })
 
@@ -590,7 +590,7 @@ test('5. High-concurrency stress test (500 parallel calls) + WAL snapshot crash 
       } else {
         jobs.push(
           postJson(
-            `${url}/v1/act/fast.compute`,
+            `${url}/v1/act/@fast${i % 2 === 0 ? 'a' : 'b'}/compute`,
             { x: i },
             { Authorization: `Bearer ${buyer.apiKey}` }
           )
@@ -606,7 +606,7 @@ test('5. High-concurrency stress test (500 parallel calls) + WAL snapshot crash 
     app.ledger.compactSnapshot()
     for (let i = 0; i < 20; i++) {
       await postJson(
-        `${url}/v1/act/fast.compute`,
+        `${url}/v1/act/@fast${i % 2 === 0 ? 'a' : 'b'}/compute`,
         { x: i },
         { Authorization: `Bearer ${buyer.apiKey}` }
       )
