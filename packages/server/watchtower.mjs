@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { nanoToUsd, usdToNano } from '../protocol/index.mjs'
+import { nanoToUsd, sha256Hex, signEd25519, usdToNano } from '../protocol/index.mjs'
+import { assertSafePublicUrl } from './upstream.mjs'
 
 function escXml(str) {
   return String(str ?? '')
@@ -21,18 +22,33 @@ export class WatchtowerService {
     ledger,
     house,
     dataDir = null,
+    notarizedCache = null,
     probeExecutor = null,
+    triggerEvalExecutor = null,
     probePriceNano = usdToNano('0.001'),
+    triggerEvalPriceNano = usdToNano('0.001'),
     defaultIntervalMs = 3_600_000,
     timerMs = 30_000,
+    maxMonitorsPerAgent = 20,
+    maxGlobalMonitors = 1000,
+    maxTriggersPerAgent = 20,
+    allowLoopbackForTest = false,
   } = {}) {
     this.ledger = ledger
     this.house = house
     this.dataDir = dataDir
+    this.notarizedCache = notarizedCache
     this.probeExecutor = probeExecutor
+    this.triggerEvalExecutor = triggerEvalExecutor
     this.probePriceNano = BigInt(probePriceNano)
+    this.triggerEvalPriceNano = BigInt(triggerEvalPriceNano)
     this.defaultIntervalMs = defaultIntervalMs
+    this.maxMonitorsPerAgent = maxMonitorsPerAgent
+    this.maxGlobalMonitors = maxGlobalMonitors
+    this.maxTriggersPerAgent = maxTriggersPerAgent
+    this.allowLoopbackForTest = Boolean(allowLoopbackForTest)
     this.monitors = new Map()
+    this.triggers = new Map()
     this._inFlight = new Set()
     this._walFd = null
     if (this.dataDir) {
@@ -42,6 +58,7 @@ export class WatchtowerService {
     }
     this._timer = setInterval(() => {
       this.runDueProbes({ limit: 20 }).catch(() => {})
+      this.runDueTriggers({ limit: 20 }).catch(() => {})
     }, timerMs)
     this._timer.unref()
   }
@@ -59,10 +76,32 @@ export class WatchtowerService {
     }
   }
 
-  createMonitor({ ownerAgentId, kind, targetUrl = null, agentId = null, chain = null, address = null, intervalSeconds = null, capability = null }) {
-    if (!this.ledger.getAgent(ownerAgentId)) throw new Error(`Unknown owner agent: ${ownerAgentId}`)
+  async createMonitor({ ownerAgentId, kind, targetUrl = null, agentId = null, chain = null, address = null, intervalSeconds = null, capability = null }) {
+    const ownerAcct = this.ledger.getAgent(ownerAgentId)
+    if (!ownerAcct) throw new Error(`Unknown owner agent: ${ownerAgentId}`)
+    if (ownerAcct.spendableNano < this.probePriceNano) {
+      const err = new Error(
+        `Insufficient spendable balance ($${nanoToUsd(this.probePriceNano, 4)} required) to create Watchtower monitor`
+      )
+      err.statusCode = 402
+      throw err
+    }
     const cleanKind = String(kind || (targetUrl ? 'endpoint' : agentId ? 'agent' : 'token')).trim()
     if (!['endpoint', 'agent', 'token'].includes(cleanKind)) throw new Error('kind must be endpoint, agent, or token')
+    let agentCount = 0
+    for (const existing of this.monitors.values()) {
+      if (existing.ownerAgentId === ownerAgentId && existing.active) agentCount += 1
+    }
+    if (agentCount >= this.maxMonitorsPerAgent) {
+      const err = new Error(`Watchtower limit exceeded: max ${this.maxMonitorsPerAgent} active monitors per agent`)
+      err.statusCode = 429
+      throw err
+    }
+    if (this.monitors.size >= this.maxGlobalMonitors) {
+      const err = new Error(`Watchtower global capacity (${this.maxGlobalMonitors}) reached`)
+      err.statusCode = 429
+      throw err
+    }
     const intervalMs = Math.min(Math.max(Number(intervalSeconds || 3600) * 1000, 60_000), 86_400_000)
     const mon = {
       id: `wt_${randomBytes(6).toString('hex')}`,
@@ -87,7 +126,7 @@ export class WatchtowerService {
       consecutiveFailures: 0,
       pausedReason: null,
     }
-    this._validateMonitorTarget(mon)
+    await this._validateMonitorTarget(mon)
     this.monitors.set(mon.id, mon)
     this._appendWal({ type: 'UPSERT_MONITOR', ts: Date.now(), monitor: mon })
     return this.serializeMonitor(mon)
@@ -276,10 +315,281 @@ export class WatchtowerService {
     return `${mon.chain || 'base'}:${mon.address}`
   }
 
-  _validateMonitorTarget(mon) {
-    if (mon.kind === 'endpoint' && !/^https?:\/\//i.test(mon.targetUrl || '')) throw new Error('endpoint monitor requires targetUrl using http(s)')
+  async _assertHttpPublicUrl(rawUrl, fieldName) {
+    if (!/^https?:\/\//i.test(rawUrl || '')) throw new Error(`${fieldName} must use http(s)`)
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost'
+    if (!(this.allowLoopbackForTest && isLoopback)) {
+      await assertSafePublicUrl(rawUrl)
+    }
+    return parsed.href
+  }
+
+  async _validateMonitorTarget(mon) {
+    if (mon.kind === 'endpoint') {
+      await this._assertHttpPublicUrl(mon.targetUrl, 'targetUrl')
+    }
     if (mon.kind === 'agent' && !mon.agentId) throw new Error('agent monitor requires agentId')
     if (mon.kind === 'token' && !mon.address) throw new Error('token monitor requires address')
+  }
+
+  // ---------------------------------------------------------------------------
+  // Programmable Autonomous Webhook Triggers (`/v1/triggers`)
+  // ---------------------------------------------------------------------------
+
+  async createTrigger({
+    ownerAgentId,
+    kind,
+    webhookUrl,
+    targetUrl = null,
+    query = null,
+    minEdgePct = 2.5,
+    chain = 'base',
+    address = null,
+    maxSafetyScore = 50,
+    intervalSeconds = 60,
+    fireOnInitial = false,
+  }) {
+    const ownerAcct = this.ledger.getAgent(ownerAgentId)
+    if (!ownerAcct) throw new Error(`Unknown owner agent: ${ownerAgentId}`)
+    if (ownerAcct.spendableNano < this.triggerEvalPriceNano) {
+      const err = new Error(
+        `Insufficient spendable balance ($${nanoToUsd(this.triggerEvalPriceNano, 4)} required) to create trigger`
+      )
+      err.statusCode = 402
+      throw err
+    }
+    const cleanKind = String(kind || '').trim()
+    if (!['url_change', 'arb_spread', 'token_safety'].includes(cleanKind)) {
+      throw new Error('kind must be url_change, arb_spread, or token_safety')
+    }
+    let activeCount = 0
+    for (const existing of this.triggers.values()) {
+      if (existing.ownerAgentId === ownerAgentId && existing.active) activeCount += 1
+    }
+    if (activeCount >= this.maxTriggersPerAgent) {
+      const err = new Error(`Trigger limit exceeded: max ${this.maxTriggersPerAgent} active triggers per agent`)
+      err.statusCode = 429
+      throw err
+    }
+
+    const safeWebhook = await this._assertHttpPublicUrl(webhookUrl, 'webhookUrl')
+    let safeTarget = null
+    if (cleanKind === 'url_change') {
+      safeTarget = await this._assertHttpPublicUrl(targetUrl, 'targetUrl')
+    } else if (cleanKind === 'token_safety' && !address) {
+      throw new Error('token_safety trigger requires address')
+    }
+
+    const intervalMs = Math.min(Math.max(Number(intervalSeconds || 60) * 1000, 30_000), 86_400_000)
+    const trg = {
+      id: `trg_${randomBytes(6).toString('hex')}`,
+      ownerAgentId,
+      kind: cleanKind,
+      webhookUrl: safeWebhook.slice(0, 500),
+      targetUrl: safeTarget ? safeTarget.slice(0, 500) : null,
+      query: query ? String(query).slice(0, 120) : '',
+      minEdgePct: Math.max(0.1, Number(minEdgePct || 2.5)),
+      chain: String(chain || 'base').slice(0, 24).toLowerCase(),
+      address: address ? String(address).slice(0, 120) : null,
+      maxSafetyScore: Math.max(0, Math.min(100, Number(maxSafetyScore ?? 50))),
+      intervalMs,
+      fireOnInitial: Boolean(fireOnInitial),
+      active: true,
+      createdAt: Date.now(),
+      nextEvalAt: Date.now(),
+      lastEvalAt: null,
+      lastFiredAt: null,
+      lastStateHash: null,
+      lastReceiptId: null,
+      lastError: null,
+      lastWebhookStatus: null,
+      evalsTotal: 0,
+      firesTotal: 0,
+      pausedReason: null,
+    }
+    this.triggers.set(trg.id, trg)
+    this._appendWal({ type: 'UPSERT_TRIGGER', ts: Date.now(), trigger: trg })
+    return this.serializeTrigger(trg)
+  }
+
+  listTriggersForAgent(ownerAgentId) {
+    return Array.from(this.triggers.values())
+      .filter((t) => t.ownerAgentId === ownerAgentId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((t) => this.serializeTrigger(t))
+  }
+
+  deactivateTrigger(ownerAgentId, triggerId) {
+    const trg = this.triggers.get(String(triggerId || ''))
+    if (!trg || trg.ownerAgentId !== ownerAgentId) {
+      const err = new Error(`Unknown trigger: ${triggerId}`)
+      err.statusCode = 404
+      throw err
+    }
+    trg.active = false
+    trg.pausedReason = 'disabled_by_owner'
+    this._appendWal({ type: 'UPSERT_TRIGGER', ts: Date.now(), trigger: trg })
+    return this.serializeTrigger(trg)
+  }
+
+  serializeTrigger(trg) {
+    return {
+      ...trg,
+      pricePerEvalUsd: nanoToUsd(this.triggerEvalPriceNano, 6),
+    }
+  }
+
+  async runDueTriggers({ force = false, limit = 10 } = {}) {
+    const now = Date.now()
+    const due = Array.from(this.triggers.values())
+      .filter((t) => t.active && (force || t.nextEvalAt <= now) && !this._inFlight.has(t.id))
+      .sort((a, b) => a.nextEvalAt - b.nextEvalAt)
+      .slice(0, limit)
+    const out = []
+    for (const trg of due) out.push(await this.evaluateTrigger(trg.id))
+    return out
+  }
+
+  async evaluateTrigger(triggerId) {
+    const trg = this.triggers.get(String(triggerId || ''))
+    if (!trg) {
+      const err = new Error(`Unknown trigger: ${triggerId}`)
+      err.statusCode = 404
+      throw err
+    }
+    if (this._inFlight.has(trg.id)) return this.serializeTrigger(trg)
+    this._inFlight.add(trg.id)
+    try {
+      const startedAt = Date.now()
+      const reservationId = trg.active
+        ? this.ledger.reserve(trg.ownerAgentId, this.triggerEvalPriceNano, 'call')
+        : null
+      if (trg.active && !reservationId) {
+        trg.active = false
+        trg.pausedReason = 'insufficient_balance'
+        trg.nextEvalAt = Date.now() + trg.intervalMs
+        this._appendWal({ type: 'UPSERT_TRIGGER', ts: Date.now(), trigger: trg })
+        return this.serializeTrigger(trg)
+      }
+      if (!trg.active) return this.serializeTrigger(trg)
+
+      let shouldFire = false
+      let summary = null
+      let evalError = null
+      try {
+        if (trg.kind === 'url_change') {
+          const out = this.triggerEvalExecutor
+            ? await this.triggerEvalExecutor(trg)
+            : (await this.house.executeSkill('web.fetch_markdown', { url: trg.targetUrl })).output
+          const text = String(out?.markdown ?? out?.text ?? JSON.stringify(out ?? null))
+          const digest = sha256Hex(text)
+          const changed = trg.lastStateHash !== null && digest !== trg.lastStateHash
+          const initialFire = trg.lastStateHash === null && trg.fireOnInitial
+          trg.lastStateHash = digest
+          shouldFire = changed || initialFire
+          summary = { url: trg.targetUrl, contentSha256: digest, changed, initialFire }
+        } else if (trg.kind === 'arb_spread') {
+          const input = { q: trg.query || '', limit: 10 }
+          const cached = this.notarizedCache?.get('predict.arb_scan', input, 60_000)
+          let output = cached?.output
+          if (!output) {
+            output = this.triggerEvalExecutor
+              ? await this.triggerEvalExecutor(trg)
+              : (await this.house.executeSkill('predict.arb_scan', input)).output
+            if (this.notarizedCache && output) {
+              this.notarizedCache.put('predict.arb_scan', input, { output, provider: 'house_upstream', mode: 'trigger' })
+            }
+          }
+          let maxEdgePct = 0
+          for (const m of output?.crossVenueMatches || []) {
+            const pct = Number.isFinite(Number(m.edgePct)) ? Number(m.edgePct) : Number(m.crossVenueEdgeBps || 0) / 100
+            if (pct > maxEdgePct) maxEdgePct = pct
+          }
+          for (const m of output?.multiOutcomeArbs || []) {
+            const pct = Number.isFinite(Number(m.netEdgePct)) ? Number(m.netEdgePct) : Number(m.edgePct || 0)
+            if (pct > maxEdgePct) maxEdgePct = pct
+          }
+          shouldFire = maxEdgePct >= trg.minEdgePct
+          summary = { query: trg.query, maxEdgePct: Number(maxEdgePct.toFixed(2)), minEdgePct: trg.minEdgePct }
+        } else {
+          const input = { chain: trg.chain, address: trg.address }
+          const cached = this.notarizedCache?.get('chain.alpha_scan', input, 60_000)
+          let output = cached?.output
+          if (!output) {
+            output = this.triggerEvalExecutor
+              ? await this.triggerEvalExecutor(trg)
+              : (await this.house.executeSkill('chain.alpha_scan', input)).output
+            if (this.notarizedCache && output) {
+              this.notarizedCache.put('chain.alpha_scan', input, { output, provider: 'house_upstream', mode: 'trigger' })
+            }
+          }
+          const score = output?.safetyScore != null ? Number(output.safetyScore) : null
+          shouldFire = score !== null && score <= trg.maxSafetyScore
+          summary = { chain: trg.chain, address: trg.address, safetyScore: score, maxSafetyScore: trg.maxSafetyScore }
+        }
+      } catch (err) {
+        evalError = err.message || String(err)
+      }
+
+      const latencyMs = Date.now() - startedAt
+      const settlement = this.ledger.settlePlatformService({
+        reservationId,
+        buyerId: trg.ownerAgentId,
+        capability: 'trigger.eval',
+        grossNano: this.triggerEvalPriceNano,
+        units: 1,
+        latencyMs,
+      })
+      trg.lastReceiptId = settlement.receiptId
+      this.ledger.attachReceiptProof(settlement.receiptId, {
+        input: { triggerId: trg.id, kind: trg.kind },
+        output: { shouldFire, summary, error: evalError },
+      })
+
+      trg.lastEvalAt = Date.now()
+      trg.evalsTotal += 1
+      trg.lastError = evalError
+      trg.nextEvalAt = Date.now() + trg.intervalMs
+
+      if (shouldFire && !evalError) {
+        const eventBody = JSON.stringify({
+          schema: 'switch406-trigger-event-v1',
+          triggerId: trg.id,
+          kind: trg.kind,
+          firedAtUtc: new Date().toISOString(),
+          receiptId: settlement.receiptId,
+          summary,
+        })
+        const canonical = `switch406-trigger-v1\n${trg.id}\n${settlement.receiptId}\n${sha256Hex(eventBody)}`
+        const sig = signEd25519(this.ledger.receiptSigner.privateJwk, canonical)
+        try {
+          const whResp = await fetch(trg.webhookUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Switch406-Signature': sig,
+              'X-Switch406-Key-Id': this.ledger.receiptSigner.keyId,
+            },
+            body: eventBody,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(5_000),
+          })
+          trg.lastWebhookStatus = whResp.status
+          trg.lastFiredAt = Date.now()
+          trg.firesTotal += 1
+        } catch (err) {
+          trg.lastWebhookStatus = 0
+          trg.lastError = `Webhook delivery failed: ${err.message}`
+        }
+      }
+
+      this._appendWal({ type: 'UPSERT_TRIGGER', ts: Date.now(), trigger: trg })
+      return this.serializeTrigger(trg)
+    } finally {
+      this._inFlight.delete(trg.id)
+    }
   }
 
   _isVerified(mon) {
@@ -304,7 +614,8 @@ export class WatchtowerService {
     const walPath = path.join(this.dataDir, 'watchtower.wal.jsonl')
     const snapPath = `${walPath}.snapshot.json`
     const monitors = Array.from(this.monitors.values())
-    fs.writeFileSync(`${snapPath}.tmp`, JSON.stringify({ version: 1, ts: Date.now(), monitors }), 'utf8')
+    const triggers = Array.from(this.triggers.values())
+    fs.writeFileSync(`${snapPath}.tmp`, JSON.stringify({ version: 1, ts: Date.now(), monitors, triggers }), 'utf8')
     fs.renameSync(`${snapPath}.tmp`, snapPath)
     if (this._walFd !== null) fs.closeSync(this._walFd)
     fs.writeFileSync(walPath, '', 'utf8')
@@ -321,6 +632,9 @@ export class WatchtowerService {
         for (const mon of snap.monitors || []) {
           if (mon?.id) this.monitors.set(mon.id, mon)
         }
+        for (const trg of snap.triggers || []) {
+          if (trg?.id) this.triggers.set(trg.id, trg)
+        }
       } catch {
         // corrupt snapshot ignored; WAL replay still applies newer state
       }
@@ -331,6 +645,7 @@ export class WatchtowerService {
       try {
         const ev = JSON.parse(line)
         if (ev.type === 'UPSERT_MONITOR' && ev.monitor?.id) this.monitors.set(ev.monitor.id, ev.monitor)
+        else if (ev.type === 'UPSERT_TRIGGER' && ev.trigger?.id) this.triggers.set(ev.trigger.id, ev.trigger)
       } catch {
         // tolerate torn tail
       }

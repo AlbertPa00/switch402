@@ -125,6 +125,8 @@ export class AgentKvStore {
       return null
     }
     rec.lastAccessAt = Date.now()
+    this.records.delete(id)
+    this.records.set(id, rec)
     return this.serializeRecord(rec, { includeValue: true })
   }
 
@@ -175,7 +177,10 @@ export class AgentKvStore {
       ttlSeconds: ttl,
       lastAccessAt: now,
     }
-    if (existing) this.totalBytes -= existing.sizeBytes
+    if (existing) {
+      this.totalBytes -= existing.sizeBytes
+      this.records.delete(id)
+    }
     this.records.set(id, rec)
     this.totalBytes += rec.sizeBytes
     this._enforceAgentCap(agentId)
@@ -278,19 +283,21 @@ export class AgentKvStore {
   }
 
   _enforceAgentCap(agentId) {
-    const owned = Array.from(this.records.values()).filter((r) => r.agentId === agentId)
-    if (owned.length <= this.maxEntriesPerAgent) return
-    owned.sort((a, b) => a.lastAccessAt - b.lastAccessAt)
-    for (const rec of owned.slice(0, owned.length - this.maxEntriesPerAgent)) {
-      this._deleteRecord(rec.id, 'per_agent_lru')
+    const ownedIds = []
+    for (const [id, rec] of this.records.entries()) {
+      if (rec.agentId === agentId) ownedIds.push(id)
+    }
+    const excess = ownedIds.length - this.maxEntriesPerAgent
+    for (let i = 0; i < excess; i++) {
+      this._deleteRecord(ownedIds[i], 'per_agent_lru')
     }
   }
 
   _enforceGlobalCaps() {
     while (this.records.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) {
-      const oldest = Array.from(this.records.values()).sort((a, b) => a.lastAccessAt - b.lastAccessAt)[0]
-      if (!oldest) break
-      this._deleteRecord(oldest.id, 'global_lru')
+      const oldestId = this.records.keys().next().value
+      if (!oldestId) break
+      this._deleteRecord(oldestId, 'global_lru')
     }
   }
 
@@ -359,7 +366,10 @@ export class AgentKvStore {
         lastAccessAt: Number(raw.updatedAt || Date.now()),
       }
       const prev = this.records.get(rec.id)
-      if (prev) this.totalBytes -= prev.sizeBytes
+      if (prev) {
+        this.totalBytes -= prev.sizeBytes
+        this.records.delete(rec.id)
+      }
       this.records.set(rec.id, rec)
       this.totalBytes += rec.sizeBytes
     } catch {

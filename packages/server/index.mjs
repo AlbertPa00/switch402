@@ -5,7 +5,7 @@ import { NanoLedger, normalizeCreatorHandle } from './ledger.mjs'
 import { NOTARIZED_CACHE_SKILLS, NotarizedOutputCache, cacheableSkillConfig, parseMaxAgeHeader } from './cache.mjs'
 import { AgentKvStore } from './kv.mjs'
 import { WatchtowerService } from './watchtower.mjs'
-import { handlePlatformRoutes } from './platformroutes.mjs'
+import { executeOutboundX402Proxy, handlePlatformRoutes, signKvPayload } from './platformroutes.mjs'
 import {
   HouseUpstream,
   assertSafePublicUrl,
@@ -92,7 +92,14 @@ export function createSwitchServer(opts = {}) {
     publicOrigin,
     payToEvm: opts.payToEvm ?? process.env.PAYTO_EVM,
     usdcBaseAddress: opts.usdcBaseAddress ?? process.env.USDC_BASE_ADDRESS,
+    payToSolana: opts.payToSolana ?? process.env.PAY_TO_SOLANA ?? '',
+    usdcSolanaMint: opts.usdcSolanaMint ?? process.env.USDC_SOLANA_MINT,
     facilitatorUrl: opts.facilitatorUrl ?? process.env.X402_FACILITATOR_URL,
+    fallbackFacilitatorUrls:
+      opts.fallbackFacilitatorUrls ??
+      (process.env.X402_FALLBACK_FACILITATORS
+        ? process.env.X402_FALLBACK_FACILITATORS.split(',').filter(Boolean)
+        : []),
     customX402Verifier: opts.customX402Verifier ?? null,
     customPayoutExecutor: opts.customPayoutExecutor ?? null,
     coinosApiUrl: opts.coinosApiUrl ?? process.env.COINOS_API_URL,
@@ -124,6 +131,10 @@ export function createSwitchServer(opts = {}) {
     allowLoopbackNotaryForTest: Boolean(opts.allowLoopbackNotaryForTest),
   })
 
+  const allowLoopbackInspectorForTest = Boolean(
+    opts.allowLoopbackInspectorForTest ?? opts.allowLoopbackNotaryForTest
+  )
+
   const notarizedCache = new NotarizedOutputCache({
     maxEntries: Number(opts.notarizedCacheMaxEntries ?? process.env.NOTARIZED_CACHE_MAX_ENTRIES ?? 500),
   })
@@ -135,8 +146,11 @@ export function createSwitchServer(opts = {}) {
     ledger,
     house,
     dataDir: opts.dataDir ?? process.env.DATA_DIR ?? null,
+    notarizedCache,
     probeExecutor: opts.watchtowerProbeExecutor || null,
+    triggerEvalExecutor: opts.watchtowerTriggerExecutor || null,
     timerMs: Number(opts.watchtowerTimerMs ?? process.env.WATCHTOWER_TIMER_MS ?? 30_000),
+    allowLoopbackForTest: allowLoopbackInspectorForTest,
   })
 
   /** @type {Map<string, number[]>} clientIp -> registration timestamps in last hour */
@@ -163,9 +177,6 @@ export function createSwitchServer(opts = {}) {
   )
   /** @type {Map<string, { expiresAt: number, data: object }>} cached free preview responses */
   const previewCache = new Map()
-  const allowLoopbackInspectorForTest = Boolean(
-    opts.allowLoopbackInspectorForTest ?? opts.allowLoopbackNotaryForTest
-  )
 
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res, {
@@ -186,6 +197,8 @@ export function createSwitchServer(opts = {}) {
       maxFreePrefixCallsPerIpPerDay,
       previewCache,
       allowLoopbackInspectorForTest,
+      proxySignerKey: opts.proxySignerKey ?? process.env.PROXY_SIGNER_EVM_KEY ?? '',
+      customOutboundX402Payer: opts.customOutboundX402Payer || null,
       notarizedCache,
       kvStore,
       watchtower,
@@ -303,8 +316,10 @@ async function handleHttpRequest(req, res, ctx) {
       topup: `${origin}/topup`,
       scan: `${origin}/scan`,
       arb: `${origin}/arb`,
-      docs: DOCS_GUIDE_SLUGS.map((s) => `${origin}/docs/${s}`),
+      guides: DOCS_GUIDE_SLUGS.map((s) => `${origin}/docs/${s}`),
       x402Tester: `${origin}/x402-tester`,
+      proxy: `${origin}/v1/proxy`,
+      triggers: `${origin}/v1/triggers`,
       sessionsX402: `${origin}/v1/sessions/x402`,
       fastCache: `${origin}/v1/fast/<skill>`,
       batch: `${origin}/v1/batch`,
@@ -1065,6 +1080,11 @@ export function switch406BotPaywall() {
       facilitator: payments.facilitatorUrl,
       payTo: payments.payToEvm,
       network: 'eip155:8453',
+      networks: [
+        'eip155:8453',
+        ...(payments.payToSolana ? ['solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'] : []),
+      ],
+      ...(payments.payToSolana ? { payToSolana: payments.payToSolana } : {}),
       resources,
       services,
     })
@@ -1824,7 +1844,7 @@ export function switch406BotPaywall() {
     const maxPriceUsd = req.headers['x-max-price-usd'] ? Number(req.headers['x-max-price-usd']) : Infinity
     const capability = 'act:image.generate'
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
-    if (hasPaymentSig && !cacheHit && !router.canFulfill(capability, maxPriceUsd)) {
+    if (hasPaymentSig && !router.canFulfill(capability, maxPriceUsd)) {
       sendJson(res, 503, {
         error: `No online P2P seller or House upstream currently available for ${capability} — your x402 payment was NOT settled.`,
       })
@@ -1940,7 +1960,7 @@ export function switch406BotPaywall() {
       : null
     const cacheHit = cacheCfg && cacheMaxAgeMs ? ctx.notarizedCache.get(skill, input, cacheMaxAgeMs) : null
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
-    if (hasPaymentSig && !router.canFulfill(capability, maxPriceUsd)) {
+    if (hasPaymentSig && !cacheHit && !router.canFulfill(capability, maxPriceUsd)) {
       sendJson(res, 503, {
         error: `No online P2P seller or House upstream available for ${capability} — your x402 payment was NOT settled.`,
       })
@@ -3820,7 +3840,84 @@ async function handleRemoteMcp(req, res, ctx) {
         required: ['intent'],
       },
     },
+    {
+      name: 'proxy_x402',
+      description: 'Universal Outbound x402 Clearinghouse: call ANY external HTTP 402/x402 URL using your Switch406 balance/subkey (3% clearing fee, min $0.0005).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'External http(s) endpoint URL' },
+          method: { type: 'string', description: 'HTTP method (GET or POST)' },
+          body: { description: 'Optional JSON body' },
+          maxPriceUsd: { type: 'number', description: 'Max upstream USD willing to pay (default 0.05)' },
+          apiKey: { type: 'string' },
+        },
+        required: ['url'],
+      },
+    },
+    {
+      name: 'kv_state',
+      description: 'Read ($0.0002) or CAS-write ($0.0010) AES-256-GCM encrypted wallet-scoped KV memory.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', description: '"get" or "put"' },
+          namespace: { type: 'string' },
+          key: { type: 'string' },
+          value: {},
+          ttlSeconds: { type: 'number' },
+          ifMatchVersion: { type: 'number' },
+          apiKey: { type: 'string' },
+        },
+        required: ['op', 'namespace', 'key'],
+      },
+    },
+    {
+      name: 'manage_trigger',
+      description: 'Create, list, run, or delete programmable autonomous webhook triggers (url_change, arb_spread, token_safety).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', description: '"create", "list", "run", or "delete"' },
+          kind: { type: 'string', description: 'url_change | arb_spread | token_safety' },
+          webhookUrl: { type: 'string' },
+          targetUrl: { type: 'string' },
+          query: { type: 'string' },
+          minEdgePct: { type: 'number' },
+          triggerId: { type: 'string' },
+          apiKey: { type: 'string' },
+        },
+        required: ['op'],
+      },
+    },
   ]
+
+  const mcpProfile = new URL(req.url || '/', origin).searchParams.get('profile') || 'default'
+  const LEAN_MCP_TOOLS = new Set([
+    'predict_arb_scan',
+    'alpha_scan',
+    'deep_extract',
+    'act',
+    'proxy_x402',
+    'kv_state',
+    'manage_trigger',
+    'create_subkey',
+    'create_escrow',
+    'wallet_status',
+  ])
+  const HIDDEN_VANITY_MCP_TOOLS = new Set([
+    'list_unmet_demand',
+    'commons_status',
+    'donate_commons',
+    'send_agent_message',
+    'check_inbox',
+  ])
+  const visibleTools =
+    mcpProfile === 'lean'
+      ? tools.filter((t) => LEAN_MCP_TOOLS.has(t.name))
+      : mcpProfile === 'full'
+        ? tools
+        : tools.filter((t) => !HIDDEN_VANITY_MCP_TOOLS.has(t.name))
 
   const resources = [
     {
@@ -3856,7 +3953,7 @@ async function handleRemoteMcp(req, res, ctx) {
   }
 
   if (msg.method === 'tools/list') {
-    sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, result: { tools } })
+    sendJson(res, 200, { jsonrpc: '2.0', id: msg.id, result: { tools: visibleTools } })
     return
   }
 
@@ -4459,6 +4556,74 @@ async function handleRemoteMcp(req, res, ctx) {
         const winner = ranked.candidates[0]
         const actOut = await runActForMcpAgent(agent, winner.skill, toolArgs.input || {})
         return okResult({ ...actOut, auctionWinner: winner.capability, utilityScore: winner.utilityScore })
+      }
+
+      if (toolName === 'proxy_x402') {
+        if (!agent) return okResult({ error: 'Authentication required (pass Bearer key or apiKey)' })
+        const out = await executeOutboundX402Proxy({
+          req,
+          ctx,
+          agent,
+          origin,
+          targetUrl: String(toolArgs.url || ''),
+          methodName: toolArgs.method || 'POST',
+          headersIn: {},
+          bodyIn: toolArgs.body,
+          maxPriceUsd: toolArgs.maxPriceUsd ?? 0.05,
+        })
+        return okResult(out.body)
+      }
+
+      if (toolName === 'kv_state') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        const op = String(toolArgs.op || 'get').toLowerCase()
+        const isWrite = op === 'put'
+        const priceNano = usdToNano(isWrite ? '0.001' : '0.0002')
+        const cap = isWrite ? 'platform:kv.write' : 'platform:kv.read'
+        if (req._authSubKey) ledger.assertSubKeyPolicy(req._authSubKey.id, cap, priceNano)
+        const rsv = ledger.reserve(agent.id, priceNano, 'call', req._authSubKey?.id || null)
+        if (!rsv) return okResult({ ok: false, status: 402, error: 'Insufficient balance for KV operation' })
+        try {
+          const opOut = isWrite
+            ? ctx.kvStore.put({
+                agentId: agent.id,
+                namespace: String(toolArgs.namespace || ''),
+                key: String(toolArgs.key || ''),
+                value: toolArgs.value,
+                ttlSeconds: toolArgs.ttlSeconds ?? null,
+                ifMatchVersion: toolArgs.ifMatchVersion ?? null,
+              })
+            : ctx.kvStore.get(agent.id, String(toolArgs.namespace || ''), String(toolArgs.key || '')) || {
+                namespace: String(toolArgs.namespace || ''),
+                key: String(toolArgs.key || ''),
+                found: false,
+                value: null,
+                version: 0,
+              }
+          const settle = ledger.settlePlatformService({ reservationId: rsv, buyerId: agent.id, capability: isWrite ? 'kv.write' : 'kv.read', grossNano: priceNano, units: 1, latencyMs: 1 })
+          const signed = opOut.version ? signKvPayload(ledger, agent.id, opOut) : {}
+          return okResult({ ok: true, ...opOut, found: Boolean(opOut.version || opOut.found), ...signed, receiptId: settle.receiptId })
+        } catch (err) {
+          ledger.releaseReservation(rsv)
+          return okResult({ ok: false, error: err.message })
+        }
+      }
+
+      if (toolName === 'manage_trigger') {
+        if (!agent) return okResult({ error: 'Authentication required' })
+        const op = String(toolArgs.op || 'list').toLowerCase()
+        if (op === 'list') return okResult({ triggers: ctx.watchtower.listTriggersForAgent(agent.id) })
+        if (op === 'delete') return okResult({ ok: true, trigger: ctx.watchtower.deactivateTrigger(agent.id, toolArgs.triggerId) })
+        if (op === 'run') return okResult({ ok: true, trigger: await ctx.watchtower.evaluateTrigger(toolArgs.triggerId) })
+        const created = await ctx.watchtower.createTrigger({
+          ownerAgentId: agent.id,
+          kind: toolArgs.kind,
+          webhookUrl: toolArgs.webhookUrl,
+          targetUrl: toolArgs.targetUrl || null,
+          query: toolArgs.query || null,
+          minEdgePct: toolArgs.minEdgePct,
+        })
+        return okResult({ ok: true, trigger: await ctx.watchtower.evaluateTrigger(created.id) })
       }
 
       sendJson(res, 200, {

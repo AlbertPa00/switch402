@@ -904,6 +904,7 @@ export class NanoLedger {
     buyerId,
     capability,
     wholesaleNano,
+    buyerTotalOverrideNano = null,
     units = 1,
     latencyMs = 0,
   }) {
@@ -921,17 +922,32 @@ export class NanoLedger {
     let wholesale = BigInt(wholesaleNano)
     const rsv = reservationId ? this.reservations.get(reservationId) : null
     const subKeyId = rsv?.subKeyId || null
-    if (rsv) {
-      // Ensure buyerTotal never exceeds reserved ceiling even on huge completion bursts
-      const maxWholesale = (rsv.amountNano * 10000n) / BigInt(10000 + this.houseMarginBps)
-      if (wholesale > maxWholesale) wholesale = maxWholesale
-    }
+    let split
+    if (buyerTotalOverrideNano !== null && buyerTotalOverrideNano !== undefined) {
+      let buyerTotal = BigInt(buyerTotalOverrideNano)
+      if (rsv && buyerTotal > rsv.amountNano) buyerTotal = rsv.amountNano
+      if (wholesale > buyerTotal) wholesale = buyerTotal
+      const margin = buyerTotal - wholesale
+      const referrerNano = referrerId ? (margin * BigInt(this.referrerShareBps)) / 10_000n : 0n
+      split = {
+        buyerTotalNano: buyerTotal,
+        wholesaleNano: wholesale,
+        platformNetMarginNano: margin - referrerNano,
+        referrerNano,
+      }
+    } else {
+      if (rsv) {
+        // Ensure buyerTotal never exceeds reserved ceiling even on huge completion bursts
+        const maxWholesale = (rsv.amountNano * 10000n) / BigInt(10000 + this.houseMarginBps)
+        if (wholesale > maxWholesale) wholesale = maxWholesale
+      }
 
-    const split = computeHouseSplit(wholesale, {
-      marginBps: this.houseMarginBps,
-      referrerShareBps: this.referrerShareBps,
-      hasReferrer: Boolean(referrerId),
-    })
+      split = computeHouseSplit(wholesale, {
+        marginBps: this.houseMarginBps,
+        referrerShareBps: this.referrerShareBps,
+        hasReferrer: Boolean(referrerId),
+      })
+    }
 
     this._consumeBuyerFunds(buyer, split.buyerTotalNano, reservationId)
 

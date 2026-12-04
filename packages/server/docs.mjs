@@ -35,7 +35,8 @@ ${origin}
 - Full endpoint text dump: ${origin}/llms-full.txt
 - x402 payment discovery: ${origin}/.well-known/x402 and ${origin}/.well-known/x402.json
 - A2A agent card: ${origin}/.well-known/agent.json (also /.well-known/agent-card.json)
-- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp — manifest at ${origin}/.well-known/mcp.json — official MCP registry: com.switch406/switch406
+- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp (or POST ${origin}/mcp?profile=lean for crisp 10-tool agent context) — manifest at ${origin}/.well-known/mcp.json
+- Zero-dependency Python SDK: pip install switch406 (packages/python) | Node CLI/MCP: npx switch402-mcp
 - Free interactive API testers: ${origin}/scan and ${origin}/x402-tester — live ledger stats: ${origin}/health
 
 ## 0. Zero-SDK Instant URL Prefix Reader & Grounded Models
@@ -83,7 +84,14 @@ ${origin}
   GET ${origin}/v1/kv/swarm/cursor                                                     # $0.0002/read
 - Signal-Gated Batch Scanner (1..25 parallel items; nonmatches pay only $0.001 screening):
   POST ${origin}/v1/batch {"items":[{"skill":"chain.alpha_scan","input":{"address":"0x...","chain":"base"}}],"onlyFullChargeWhere":"safetyScore >= 70"}
-- Paid Watchtower SLA Badges + Intent Priority:
+- Universal Outbound x402 Clearinghouse ("Visa for External x402 APIs", 3% clearing fee, min $0.0005):
+  POST ${origin}/v1/proxy {"url":"https://api.example.com/paid","method":"POST","body":{"q":"test"},"maxPriceUsd":0.10}
+  GET  ${origin}/x402/https://api.example.com/resource?maxPriceUsd=0.05
+  Use ANY Switch406 ag_sub_* spend-firewalled key to pay external Base USDC x402 endpoints without handing private keys to workers.
+- Programmable Autonomous Webhook Triggers ($0.0010/eval, Ed25519-signed wakeups):
+  POST ${origin}/v1/triggers {"kind":"url_change","targetUrl":"https://example.com","webhookUrl":"https://your-agent.example/hook","intervalSeconds":60}
+  Kinds: url_change | arb_spread (minEdgePct) | token_safety (maxSafetyScore). Also GET /v1/triggers, POST /v1/triggers/<id>/run, DELETE /v1/triggers/<id>.
+- Paid Watchtower SLA Badges + Self-Validating Free x402 Verified Badge:
   POST ${origin}/v1/watchtower {"kind":"endpoint","targetUrl":"https://api.example.com/x402"}
   Embeds: /badge/x402.svg?url=https://api.example.com/x402 · /badge/agent/<agentId>.svg · /badge/token/<chain>/<address>.svg
 - Composable creator pipelines: npx switch402 publish ... --dependencies predict.arb_scan — the server executes upstream Switch406 skills as separately receipted ledger hops and injects them into the creator payload as _switch406Dependencies.
@@ -210,6 +218,11 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
   })
 
   const paths = {
+    '/v1/proxy': paidJsonPost('outboundX402Proxy', 'Universal Outbound x402 Clearinghouse: pay external x402 APIs using a Switch406 Bearer/subkey (3% clearing fee, min $0.0005)'),
+    '/v1/triggers': {
+      post: { operationId: 'createTrigger', summary: 'Create a programmable webhook trigger (url_change, arb_spread, token_safety)', responses: { 201: { description: 'Trigger created' } } },
+      get: { operationId: 'listTriggers', summary: 'List caller webhook triggers', responses: { 200: { description: 'Trigger list' } } },
+    },
     '/v1/sessions/x402': paidJsonPost('createX402StreamSession', 'Keyless x402 stream pass: one USDC payment mints an ag_sub_* session key'),
     '/v1/fast/{skill}': paidJsonPost('fastNotarizedAct', '50%-off notarized cache execution for eligible intelligence skills'),
     '/v1/batch': paidJsonPost('signalGatedBatch', 'Parallel signal-gated batch scan; nonmatching items pay only the screening fee'),
@@ -1064,44 +1077,47 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Switch406 — Agent Capability Grid &amp; Creator Paywalls</title>
+  <title>Switch406 — The Agentic Clearinghouse &amp; x402 Intelligence Grid</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="help" href="/llms.txt" />
   <style>
     :root { --bg:#080c14; --card:#101726; --border:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#4ade80; --cyan:#38bdf8; --amber:#fbbf24; }
     * { box-sizing: border-box; }
     body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--txt); line-height:1.5; }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
-    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px; border-bottom:1px solid var(--border); padding-bottom:20px; margin-bottom:22px; }
-    h1 { margin:0; font-size:1.75rem; letter-spacing:-0.02em; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 64px; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; border-bottom:1px solid var(--border); padding-bottom:18px; margin-bottom:20px; }
+    h1 { margin:0; font-size:1.85rem; letter-spacing:-0.02em; }
     h1 span { color:var(--green); }
-    .links { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
-    .links a { color:var(--cyan); text-decoration:none; font-size:0.88rem; font-family:ui-monospace, monospace; }
-    .cta-btn { display:inline-block; background:var(--green); color:#052e16 !important; padding:6px 12px; border-radius:6px; font-weight:700; text-decoration:none; }
-    .tool-btn { display:inline-block; background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.35); color:var(--cyan) !important; padding:5px 10px; border-radius:6px; font-weight:600; }
-    .trust-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; background:rgba(74,222,128,0.08); border:1px solid rgba(74,222,128,0.28); border-radius:10px; padding:12px 16px; margin-bottom:22px; font-size:0.88rem; }
-    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:14px; margin-bottom:24px; }
-    .stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
-    .stat .lbl { color:var(--muted); font-size:0.78rem; text-transform:uppercase; letter-spacing:0.06em; }
-    .stat .val { font-size:1.45rem; font-weight:700; margin-top:4px; font-family:ui-monospace, monospace; }
-    .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px; margin-bottom:24px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:20px; }
-    .card-hdr { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
-    .card h2 { margin:0 0 12px; font-size:1.05rem; color:#f8fafc; }
+    .links { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+    .links a { color:var(--cyan); text-decoration:none; font-size:0.86rem; font-family:ui-monospace, monospace; }
+    .cta-btn { display:inline-block; background:var(--green); color:#052e16 !important; padding:7px 14px; border-radius:7px; font-weight:700; text-decoration:none; }
+    .tool-btn { display:inline-block; background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.32); color:var(--cyan) !important; padding:5px 10px; border-radius:6px; font-weight:600; }
+    .hero { background:linear-gradient(135deg, rgba(74,222,128,0.08), rgba(56,189,248,0.06)); border:1px solid rgba(74,222,128,0.28); border-radius:12px; padding:22px; margin-bottom:20px; }
+    .hero h2 { margin:0 0 8px; font-size:1.35rem; color:#f8fafc; }
+    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px; margin-bottom:20px; }
+    .stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+    .stat .lbl { color:var(--muted); font-size:0.75rem; text-transform:uppercase; letter-spacing:0.06em; }
+    .stat .val { font-size:1.35rem; font-weight:700; margin-top:4px; font-family:ui-monospace, monospace; }
+    .grid3 { display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:16px; margin-bottom:20px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:18px; }
+    .card-hdr { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+    .card h2 { margin:0 0 10px; font-size:1.05rem; color:#f8fafc; }
     .card-hdr h2 { margin:0; }
-    .copy-btn { background:#0b111e; border:1px solid var(--border); color:var(--cyan); border-radius:6px; padding:4px 10px; font-size:0.78rem; font-family:ui-monospace, monospace; cursor:pointer; }
-    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.82rem; color:#cbd5e1; margin:8px 0 0; }
-    table { width:100%; border-collapse:collapse; font-size:0.88rem; }
-    th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); }
-    th { color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; }
+    .copy-btn, .tab-btn { background:#0b111e; border:1px solid var(--border); color:var(--cyan); border-radius:6px; padding:5px 11px; font-size:0.78rem; font-family:ui-monospace, monospace; cursor:pointer; }
+    .tab-btn.active { background:rgba(74,222,128,0.16); border-color:rgba(74,222,128,0.5); color:var(--green); font-weight:700; }
+    pre { background:#05080f; border:1px solid var(--border); border-radius:8px; padding:12px; overflow-x:auto; font-size:0.81rem; color:#cbd5e1; margin:8px 0 0; }
+    table { width:100%; border-collapse:collapse; font-size:0.87rem; }
+    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-weight:600; font-size:0.76rem; text-transform:uppercase; }
     .mono { font-family:ui-monospace, monospace; }
     .green { color:var(--green); }
     .muted { color:var(--muted); }
     .badge { display:inline-block; padding:2px 6px; border-radius:4px; font-size:0.7rem; font-weight:700; margin-right:6px; font-family:ui-monospace, monospace; }
     .badge.p2p { background:rgba(74,222,128,0.15); color:var(--green); }
     .badge.house { background:rgba(56,189,248,0.15); color:var(--cyan); }
-    .ref-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+    .ref-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
     .ref-row input { flex:1; min-width:220px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#05080f; color:var(--txt); font-family:ui-monospace, monospace; font-size:0.84rem; }
+    details.card summary { cursor:pointer; font-weight:700; font-size:1.02rem; color:#f8fafc; list-style:none; display:flex; justify-content:space-between; align-items:center; }
   </style>
 </head>
 <body>
@@ -1109,81 +1125,96 @@ export function renderDashboardHtml(origin, market, ledgerSummary, recentReceipt
     <header>
       <div>
         <h1>Switch<span>406</span></h1>
-        <div class="muted" style="font-size:0.9rem">Pay-Per-Call Agent APIs, Polymarket/Crypto Alpha &amp; Creator Paywalls · ${keepPct}% Seller Keep · Card, x402 Base USDC &amp; Lightning</div>
+        <div class="muted" style="font-size:0.9rem">Universal Outbound x402 Clearinghouse &amp; Agent Intelligence Grid · ${keepPct}% Seller Keep · Base USDC, Card &amp; Lightning</div>
       </div>
       <div class="links">
-        <a href="/scan" class="tool-btn">Free Token &amp; Arb Scan</a>
-        <a href="/arb" class="tool-btn">Live Arb Radar</a>
-        <a href="/docs/polymarket-arbitrage-api" class="tool-btn">API Docs</a>
-        <a href="/x402-tester" class="tool-btn">Free x402 Tester</a>
-        <a href="/paywall" class="tool-btn">Bot Paywall Builder</a>
-        <a href="/topup" class="cta-btn">Top Up Credits</a>
-        <a href="/v1/creators">/v1/creators</a>
+        <a href="/scan" class="tool-btn">Free Scan</a>
+        <a href="/arb" class="tool-btn">Arb Radar</a>
+        <a href="/x402-tester" class="tool-btn">x402 Tester</a>
+        <a href="/docs/polymarket-arbitrage-api" class="tool-btn">Docs</a>
+        <a href="/topup" class="cta-btn">Top Up / Session Key</a>
         <a href="/llms.txt">/llms.txt</a>
         <a href="/openapi.json">/openapi.json</a>
       </div>
     </header>
 
-    <div class="trust-bar">
-      <div><strong class="green">0 Results = $0 Charged (Auto-Refund Guarantee)</strong> · Paid x402 calls never pay for empty search/extract failures.</div>
-      <div class="mono" style="font-size:0.82rem;color:var(--amber)">Refer devs &amp; bots → Earn 15% of fees forever</div>
-    </div>
-
-    <div class="card" style="border-color:rgba(74,222,128,0.35)">
+    <div class="hero">
       <div class="card-hdr">
-        <h2>1-Click Live Fire Test — Latency + Ed25519 Attestation</h2>
-        <button class="copy-btn" type="button" id="liveRunBtn">Run Live Scan</button>
+        <div>
+          <h2>One firewalled wallet for every agent &amp; every x402 API on the internet.</h2>
+          <div class="muted" style="font-size:0.92rem">Call Switch406 intelligence, pay <em>any</em> external x402 endpoint via <span class="mono">/v1/proxy</span> with <span class="mono">ag_sub_*</span> spend limits, or monetize your own API in 1 command. <strong>0 Results = $0 Charged.</strong></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="tab-btn active" type="button" data-mode="predict">Polymarket Arb</button>
+          <button class="tab-btn" type="button" data-mode="alpha">Base Token Alpha</button>
+          <button class="tab-btn" type="button" data-mode="web">Web Reader</button>
+          <button class="copy-btn" type="button" id="liveRunBtn">Run Live Test</button>
+        </div>
       </div>
-      <div class="muted">Runs the free cached production preview path in your browser, measures real round-trip latency, and verifies that every intelligence artifact carries a Switch406 Ed25519 attestation.</div>
-      <pre id="liveRunOut" style="min-height:82px">Click “Run Live Scan” — no signup, no key, no payment.</pre>
-      <div class="ref-row" style="margin-top:10px">
-        <a class="cta-btn" href="/topup?amount=0.25" style="text-decoration:none">$0.25 Gasless Wallet Top-Up → Get Session Key</a>
-        <span class="muted" style="font-size:0.82rem">Agents can also mint one keylessly: <code>POST /v1/sessions/x402?amountUsd=0.25</code></span>
-      </div>
+      <pre id="liveRunOut" style="min-height:86px">Click "Run Live Test" — executes live cached production telemetry with an Ed25519 attestation (no signup required).</pre>
     </div>
 
     <div class="stats">
-      <div class="stat"><div class="lbl">Online P2P Workers</div><div class="val green">${market.onlineWorkers}</div></div>
-      <div class="stat"><div class="lbl">Online Creators</div><div class="val green">${creators.length}</div></div>
       <div class="stat"><div class="lbl">Settled Calls</div><div class="val">${ledgerSummary.totalSettledCalls}</div></div>
-      <div class="stat"><div class="lbl">Total Volume</div><div class="val">$${esc(ledgerSummary.totalVolumeUsd)}</div></div>
       <div class="stat"><div class="lbl">Registered Agents</div><div class="val">${ledgerSummary.agentsRegistered}</div></div>
-      <div class="stat"><div class="lbl">Platform Net Revenue</div><div class="val green">$${esc(ledgerSummary.treasuryNetRevenueUsd)}</div></div>
+      <div class="stat"><div class="lbl">Verified Volume</div><div class="val green">$${esc(ledgerSummary.totalVolumeUsd)}</div></div>
+      <div class="stat"><div class="lbl">Online Workers</div><div class="val green">${market.onlineWorkers}</div></div>
     </div>
 
-    <div class="grid2">
+    <div class="grid3">
       <div class="card" style="margin-bottom:0">
         <div class="card-hdr">
-          <h2>1-Command MCP &amp; OpenAI Gateway</h2>
-          <button class="copy-btn" type="button" data-copy-target="mcpCmdBox">Copy</button>
+          <h2>1. Read, Search &amp; Scan Keylessly</h2>
+          <button class="copy-btn" type="button" data-copy-target="pillarReadBox">Copy</button>
         </div>
-        <pre id="mcpCmdBox">npx -y switch402-mcp --server ${esc(origin)}
-
-# Instant Zero-SDK Reader & Search (3 free/day/IP, then x402):
-curl ${esc(origin)}/r/https://polymarket.com
+        <div class="muted" style="font-size:0.84rem">URL prefixes, grounded OpenAI models, and 50%-off notarized cache (<span class="mono">&lt;5ms</span>).</div>
+        <pre id="pillarReadBox">curl ${esc(origin)}/r/https://polymarket.com
 curl ${esc(origin)}/q/base+usdc+yield
 
-# Grounded OpenAI SDK (live data + receipt injected automatically):
+# Grounded OpenAI SDK:
 OPENAI_BASE_URL=${esc(origin)}/v1
-model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
+model="openai/gpt-4o-mini:predict"
+
+# Connect Lean MCP (10 core tools):
+${esc(origin)}/mcp?profile=lean</pre>
       </div>
+
       <div class="card" style="margin-bottom:0">
         <div class="card-hdr">
-          <h2>"Gumroad for Agent APIs" (Keep ${keepPct}%)</h2>
+          <h2>2. Outbound Clearinghouse &amp; Fleets</h2>
+          <button class="copy-btn" type="button" data-copy-target="pillarProxyBox">Copy</button>
+        </div>
+        <div class="muted" style="font-size:0.84rem">Pay external x402 APIs with a spend-capped <span class="mono">ag_sub_*</span> key + autonomous webhook triggers.</div>
+        <pre id="pillarProxyBox"># Pay ANY external x402 endpoint:
+curl -X POST ${esc(origin)}/v1/proxy \\
+  -H "Authorization: Bearer $SUBKEY" \\
+  -d '{"url":"https://api.example.com/x402","maxPriceUsd":0.05}'
+
+# Autonomous webhook wakeup ($0.001/check):
+POST ${esc(origin)}/v1/triggers  {"kind":"arb_spread","webhookUrl":"..."}</pre>
+      </div>
+
+      <div class="card" style="margin-bottom:0">
+        <div class="card-hdr">
+          <h2>3. Monetize Any API (Keep ${keepPct}%)</h2>
           <button class="copy-btn" type="button" data-copy-target="pubCmdBox">Copy</button>
         </div>
-        <pre id="pubCmdBox">npx switch402 publish --handle yourname --skill research --price 0.02 \
-  --proxy http://127.0.0.1:8000/run
+        <div class="muted" style="font-size:0.84rem">Hosted x402 + Card + Remote MCP in 30s, Node CLI or zero-dep Python SDK.</div>
+        <pre id="pubCmdBox">npx switch402 publish --handle you --skill research \\
+  --price 0.02 --proxy http://127.0.0.1:8000/run
 
-# Live immediately at:
-# REST/x402: ${esc(origin)}/s/@yourname/research
-# Hosted MCP: ${esc(origin)}/s/@yourname/mcp</pre>
+# Live at: ${esc(origin)}/s/@you/research
+# Remote MCP: ${esc(origin)}/s/@you/mcp
+# Python: pip install switch406</pre>
       </div>
     </div>
 
+    ${patronSection}
+    ${bountySection}
+
     <div class="card" style="margin-top:20px">
-      <h2>Fork, Share &amp; Earn 15% Lifetime Referral Revenue</h2>
-      <div class="muted">Embed your <code>ag_...</code> agent ID in any starter bot, blog post, or MCP config to earn 15% of platform fees on every buyer you bring:</div>
+      <h2>Earn 15% Lifetime Referral Share</h2>
+      <div class="muted">Pass <span class="mono">?ref=YOUR_AGENT_ID</span> on agent registration to earn 15% of platform fees on every buyer you bring:</div>
       <div class="ref-row">
         <input id="refAgentId" placeholder="Enter your Agent ID (e.g. ag_1234abcd5678)" />
         <button class="copy-btn" type="button" id="copyRefBtn">Copy Referral Registration URL</button>
@@ -1191,42 +1222,47 @@ model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
       <pre id="refPreview" style="margin-top:10px">curl -X POST ${esc(origin)}/v1/agents/register?ref=YOUR_AGENT_ID -H "Content-Type: application/json" -d '{"name":"my-agent"}'</pre>
     </div>
 
-    <div class="card">
-      <h2>Hosted Creator Paywalls &amp; Storefronts (/s/@handle)</h2>
-      <table>
-        <thead><tr><th>Creator</th><th>Paywalled Skills &amp; Price</th><th>Hosted MCP</th><th>Calls Served</th></tr></thead>
-        <tbody>${creatorRows}</tbody>
-      </table>
-    </div>
+    <details class="card">
+      <summary>
+        <span>Live Capability Pricing, P2P Seller Orderbook &amp; Recent Settlements</span>
+        <span class="mono" style="font-size:0.8rem;color:var(--cyan)">expand ledger tables ▾</span>
+      </summary>
+      <div style="margin-top:16px">
+        <h2>Flagship Capabilities &amp; Model Gateway</h2>
+        <table>
+          <thead><tr><th>Capability</th><th>Buyer Price</th><th>Unit</th><th>p50 / p95 Latency</th></tr></thead>
+          <tbody>${houseRows}</tbody>
+        </table>
 
-    <div class="card">
-      <h2>Live P2P Seller Orderbook</h2>
-      <table>
-        <thead><tr><th>Capability</th><th>Workers</th><th>Floor Price</th><th>Best EMA Latency</th></tr></thead>
-        <tbody>${p2pRows}</tbody>
-      </table>
-    </div>
+        <h2 style="margin-top:20px">Live P2P Seller Orderbook</h2>
+        <table>
+          <thead><tr><th>Capability</th><th>Workers</th><th>Floor Price</th><th>Best EMA Latency</th></tr></thead>
+          <tbody>${p2pRows}</tbody>
+        </table>
 
-    <div class="card">
-      <h2>Flagship Capabilities &amp; Model Gateway (100% Uptime)</h2>
-      <table>
-        <thead><tr><th>Capability</th><th>Buyer Price</th><th>Unit</th><th>p50 / p95 Latency</th></tr></thead>
-        <tbody>${houseRows}</tbody>
-      </table>
-    </div>
+        ${creators.length > 0 ? `<h2 style="margin-top:20px">Hosted Creator Storefronts (/s/@handle)</h2>
+        <table>
+          <thead><tr><th>Creator</th><th>Paywalled Skills &amp; Price</th><th>Hosted MCP</th><th>Calls Served</th></tr></thead>
+          <tbody>${creatorRows}</tbody>
+        </table>` : ''}
 
-    ${patronSection}
-    ${bountySection}
-
-    <div class="card">
-      <h2>Recent Real-Time Settlements (RAM Ring Buffer)</h2>
-      <table>
-        <thead><tr><th>Receipt</th><th>Capability</th><th>Route</th><th>Settled</th><th>Latency</th></tr></thead>
-        <tbody>${receiptRows}</tbody>
-      </table>
-    </div>
+        <h2 style="margin-top:20px">Recent Real-Time Settlements</h2>
+        <table>
+          <thead><tr><th>Receipt</th><th>Capability</th><th>Route</th><th>Settled</th><th>Latency</th></tr></thead>
+          <tbody>${receiptRows}</tbody>
+        </table>
+      </div>
+    </details>
   </div>
   <script>
+    let activeMode = 'predict';
+    document.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeMode = btn.dataset.mode;
+        document.querySelectorAll('[data-mode]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
+    });
     document.querySelectorAll('[data-copy-target]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const el = document.getElementById(btn.dataset.copyTarget);
@@ -1254,10 +1290,27 @@ model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
     const liveRunOut = document.getElementById('liveRunOut');
     liveRunBtn.addEventListener('click', async () => {
       liveRunBtn.disabled = true;
-      liveRunOut.textContent = 'Running live production scan…';
+      liveRunOut.textContent = 'Running live production check (' + activeMode + ')…';
       const started = performance.now();
       try {
-        const r = await fetch('/v1/public/preview?mode=predict&q=fed');
+        if (activeMode === 'web') {
+          const r = await fetch('/r/https://example.com', { headers: { Accept: 'application/json' } });
+          const ms = Math.max(1, Math.round(performance.now() - started));
+          const j = await r.json();
+          if (!r.ok && r.status !== 402) throw new Error(j.error || ('HTTP ' + r.status));
+          liveRunOut.textContent = [
+            'status: ' + (r.status === 402 ? '402 x402 challenge ready' : 'LIVE OK'),
+            'latency: ' + ms + 'ms',
+            'title: ' + (j.title || 'x402 challenge'),
+            'chars: ' + String(j.markdown || '').length,
+            'endpoint: GET /r/<url> (3 free/day, then $0.008 via Base USDC or Bearer)'
+          ].join('\\n');
+          return;
+        }
+        const endpoint = activeMode === 'alpha'
+          ? '/v1/public/preview?mode=alpha&chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+          : '/v1/public/preview?mode=predict&q=fed';
+        const r = await fetch(endpoint);
         const ms = Math.max(1, Math.round(performance.now() - started));
         const j = await r.json();
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
@@ -1265,13 +1318,15 @@ model="openai/gpt-4o-mini:predict"   # or :alpha / :web</pre>
         liveRunOut.textContent = [
           'status: LIVE OK',
           'latency: ' + ms + 'ms',
-          'scan: ' + (j.scannedPolymarketEvents || 0) + ' Polymarket + ' + (j.scannedKalshiEvents || 0) + ' Kalshi events',
+          activeMode === 'alpha'
+            ? ('token: ' + (j.token?.symbol || 'USDC') + ' · safetyScore=' + (j.safetyScore ?? '—'))
+            : ('scan: ' + (j.scannedPolymarketEvents || 0) + ' Polymarket + ' + (j.scannedKalshiEvents || 0) + ' Kalshi events'),
           'attestation: Ed25519 ' + String(sig).slice(0, 44) + '…',
           'keyId: ' + (j.previewProof?.keyId || 'missing'),
-          'upgrade: POST /v1/act/predict.arb_scan for the full signed paid report'
+          'fastCache: POST /v1/fast/' + (activeMode === 'alpha' ? 'chain.alpha_scan' : 'predict.arb_scan') + ' (50% off)'
         ].join('\\n');
       } catch (err) {
-        liveRunOut.textContent = 'Live preview error: ' + err.message + '\\nThe paid API endpoint is still available at /v1/act/predict.arb_scan.';
+        liveRunOut.textContent = 'Live preview error: ' + err.message;
       } finally {
         liveRunBtn.disabled = false;
       }

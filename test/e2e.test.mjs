@@ -5,16 +5,20 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createHmac } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 import {
+  buildSignedEip3009PaymentHeader,
   canonicalAuthMessage,
+  deriveEvmAddress,
   generateAgentIdentity,
+  keccak256Hex,
   sha256Hex,
   signEd25519,
   usdToNano,
   verifyEd25519,
+  verifySignedEip3009PaymentHeader,
 } from '../packages/protocol/index.mjs'
 import { createSwitchServer } from '../packages/server/index.mjs'
 import { renderArbLeaderboardHtml, renderTokenPageHtml } from '../packages/server/seopages.mjs'
@@ -1258,7 +1262,7 @@ test('10. Autonomous Agent Commons: 2% fee mode, Commons donations/patrons, zero
       capabilities: [{ capability: 'act:trade.notarize', pricePerCallUsd: '0.001' }],
       handlers: {
         'act:trade.notarize': async (inp) => ({
-          sha256: sha256Hex(JSON.stringify(inp || {})),
+          sha256: sha256Hex(typeof inp?.payload === 'string' ? inp.payload : JSON.stringify(inp || {})),
           bytes: 12,
         }),
       },
@@ -2752,5 +2756,229 @@ test('17. High-margin agent infrastructure: SEO units, notarized cache, x402 str
     }
   } finally {
     try { await app.close() } catch {}
+  }
+})
+
+test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana x402 accepts, hardened watchtower/badges, webhook triggers, lean MCP & Python SDK', async () => {
+  // 18A. Pure-Node keccak256, secp256k1, and EIP-3009 signature recovery
+  assert.equal(keccak256Hex(''), '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470')
+  const signerKey = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'
+  const signerAddr = deriveEvmAddress(signerKey)
+  assert.equal(signerAddr, '0x2c7536E3605D9C16a7a3D7b1898e529396a65c23')
+  const testReq = {
+    scheme: 'exact',
+    network: 'eip155:8453',
+    amount: '10000',
+    payTo: '0xeDC5e77f1f0a2dd9Ab919687d54af2f312387A63',
+    asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    maxTimeoutSeconds: 60,
+    extra: { name: 'USD Coin', version: '2' },
+  }
+  const signedHdr = buildSignedEip3009PaymentHeader({ privateKeyHex: signerKey, requirement: testReq })
+  const sigCheck = verifySignedEip3009PaymentHeader({ paymentHeader: signedHdr, requirement: testReq })
+  assert.equal(sigCheck.ok, true)
+  assert.equal(sigCheck.signer, signerAddr)
+
+  // Mock external x402 API + webhook sink on loopback
+  const webhookEvents = []
+  let dynamicPageText = 'Initial Polymarket state v1'
+  const extServer = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    if (req.url === '/paid-intel') {
+      const reqDef = {
+        scheme: 'exact',
+        network: 'eip155:8453',
+        amount: '10000',
+        payTo: '0xeDC5e77f1f0a2dd9Ab919687d54af2f312387A63',
+        asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        maxTimeoutSeconds: 60,
+        extra: { name: 'USD Coin', version: '2' },
+      }
+      const payHdr = req.headers['payment-signature']
+      if (!payHdr) {
+        const challengePayload = { x402Version: 2, accepts: [reqDef], resource: { url: 'http://127.0.0.1/paid-intel' } }
+        res.writeHead(402, {
+          'Content-Type': 'application/json',
+          'PAYMENT-REQUIRED': Buffer.from(JSON.stringify(challengePayload), 'utf8').toString('base64'),
+        })
+        res.end(JSON.stringify(challengePayload))
+        return
+      }
+      const ver = verifySignedEip3009PaymentHeader({ paymentHeader: payHdr, requirement: reqDef })
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'PAYMENT-RESPONSE': Buffer.from(JSON.stringify({ success: true, signer: ver.signer }), 'utf8').toString('base64'),
+      })
+      res.end(JSON.stringify({ externalAlpha: 42, signedBy: ver.signer, echoed: JSON.parse(rawBody || '{}') }))
+      return
+    }
+    if (req.url === '/watched-page') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end(dynamicPageText)
+      return
+    }
+    if (req.url === '/webhook') {
+      webhookEvents.push({
+        headers: req.headers,
+        body: rawBody,
+        json: JSON.parse(rawBody),
+      })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"received":true}')
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise((r) => extServer.listen(0, '127.0.0.1', r))
+  const extBase = `http://127.0.0.1:${extServer.address().port}`
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw402-t18-'))
+  let houseOffline = false
+  const app = createSwitchServer({
+    dataDir: tmpDir,
+    allowLoopbackInspectorForTest: true,
+    proxySignerKey: signerKey,
+    payToSolana: 'So11111111111111111111111111111111111111112',
+    customX402Verifier: async (sig, reqObj) =>
+      sig
+        ? { isValid: true, txHash: `0x_t18_${sha256Hex(sig).slice(0, 12)}`, amount: reqObj.amount }
+        : { isValid: false },
+    watchtowerTriggerExecutor: async (trg) => {
+      if (trg.kind === 'url_change') {
+        const text = await (await fetch(trg.targetUrl)).text()
+        return { markdown: text }
+      }
+      return { ok: true }
+    },
+  })
+  app.house.canFulfill = (cap) => !houseOffline && (cap === 'act:image.generate' || cap === 'act:chain.alpha_scan' || cap === 'act:predict.arb_scan')
+  app.house.executeSkill = async (skill) => {
+    if (skill === 'image.generate') return { wholesaleNano: usdToNano('0.048'), output: { created: 1, data: [{ url: 'https://example.com/img.png' }] } }
+    if (skill === 'predict.arb_scan') return { wholesaleNano: usdToNano('0.016'), output: { crossVenueMatches: [{ question: 'Fed?', edgePct: 3.1 }], multiOutcomeArbs: [], wideSpreadOpportunities: [] } }
+    return { wholesaleNano: usdToNano('0.020'), output: { safetyScore: 88, momentumScore: 70 } }
+  }
+  const { url } = await app.listen(0)
+
+  try {
+    // 18B. Fixed cacheHit bugs in /v1/images/generations and /v1/fast/:skill
+    const imgRes = await postJson(`${url}/v1/images/generations`, { prompt: 'cyberpunk' }, { 'PAYMENT-SIGNATURE': 'img_paid_1' })
+    assert.equal(imgRes.status, 200)
+    assert.ok(Array.isArray(imgRes.body.data) && imgRes.body.data.length === 1)
+
+    const buyer = (await postJson(`${url}/v1/agents/register`, { name: 't18-buyer' })).body
+    app.ledger.deposit({ agentId: buyer.agentId, amountNano: usdToNano('2.00'), txId: 't18-seed' })
+    const seedScan = await postJson(`${url}/v1/act/chain.alpha_scan`, { address: '0x111', chain: 'base' }, { Authorization: `Bearer ${buyer.apiKey}` })
+    assert.equal(seedScan.status, 200)
+    houseOffline = true
+    const cachedFast = await postJson(`${url}/v1/fast/chain.alpha_scan`, { address: '0x111', chain: 'base' }, { 'PAYMENT-SIGNATURE': 'fast_paid_cached' })
+    assert.equal(cachedFast.status, 200)
+    assert.equal(cachedFast.body.mode, 'notarized_cache_hit')
+    houseOffline = false
+
+    // 18C. Outbound x402 proxy: price ceiling rejection ($0 charged) + scoped ag_sub_* settlement with EIP-3009 signature
+    const subKeyRes = await postJson(
+      `${url}/v1/agents/me/subkeys`,
+      { label: 'proxy-bot', maxPerCallUsd: '0.05', maxDailyUsd: '0.50', allowedCapabilities: ['proxy:*', 'act:*', 'platform:watchtower'] },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(subKeyRes.status, 201)
+    const subKey = subKeyRes.body.apiKey
+
+    const balBeforeCeiling = app.ledger.getAgent(buyer.agentId).spendableNano
+    const tooExpensive = await postJson(
+      `${url}/v1/proxy`,
+      { url: `${extBase}/paid-intel`, method: 'POST', body: { q: 'hi' }, maxPriceUsd: 0.005 },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(tooExpensive.status, 402)
+    assert.equal(app.ledger.getAgent(buyer.agentId).spendableNano, balBeforeCeiling)
+
+    const proxied = await postJson(
+      `${url}/v1/proxy`,
+      { url: `${extBase}/paid-intel`, method: 'POST', body: { q: 'world' }, maxPriceUsd: 0.05 },
+      { Authorization: `Bearer ${subKey}` }
+    )
+    assert.equal(proxied.status, 200)
+    assert.equal(proxied.body.mode, 'proxy_x402_settled')
+    assert.equal(proxied.body.upstreamPaidUsd, '0.010000')
+    assert.equal(proxied.body.clearingFeeUsd, '0.000500')
+    assert.equal(proxied.body.costUsd, '0.010500')
+    assert.equal(proxied.body.output.externalAlpha, 42)
+    assert.equal(proxied.body.output.signedBy, signerAddr)
+
+    // 18D. Dual Base + Solana USDC accepts[] and Solana x402 settlement routing
+    const dual402 = await postJson(`${url}/v1/act/chain.alpha_scan`, { address: '0x222', chain: 'base' })
+    assert.equal(dual402.status, 402)
+    assert.ok(dual402.body.accepts.some((a) => a.network === 'eip155:8453'))
+    assert.ok(dual402.body.accepts.some((a) => a.network === 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'))
+    const solHdr = Buffer.from(
+      JSON.stringify({ x402Version: 2, accepted: { network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' }, payload: { sig: 'sol_ok' } }),
+      'utf8'
+    ).toString('base64')
+    const solPaid = await postJson(`${url}/v1/act/chain.alpha_scan`, { address: '0x222', chain: 'base' }, { 'PAYMENT-SIGNATURE': solHdr })
+    assert.equal(solPaid.status, 200)
+
+    // 18E. Hardened Watchtower (rejects $0 balance BEFORE persisting), self-verifying green badge & Webhook Triggers
+    const poorAgent = (await postJson(`${url}/v1/agents/register`, { name: 'poor' })).body
+    const beforeMonSize = app.watchtower.monitors.size
+    const wtReject = await postJson(`${url}/v1/watchtower`, { kind: 'agent', agentId: poorAgent.agentId }, { Authorization: `Bearer ${poorAgent.apiKey}` })
+    assert.equal(wtReject.status, 402)
+    assert.equal(app.watchtower.monitors.size, beforeMonSize)
+
+    const liveBadge = await (await fetch(`${url}/badge/x402.svg?url=${encodeURIComponent(`${extBase}/paid-intel`)}`)).text()
+    assert.match(liveBadge, /#22c55e/)
+    assert.match(liveBadge, /verified/)
+
+    const trg = await postJson(
+      `${url}/v1/triggers`,
+      { kind: 'url_change', targetUrl: `${extBase}/watched-page`, webhookUrl: `${extBase}/webhook`, intervalSeconds: 60 },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(trg.status, 201)
+    assert.equal(webhookEvents.length, 0)
+    dynamicPageText = 'Updated Polymarket edge v2!'
+    const trgRun = await postJson(`${url}/v1/triggers/${trg.body.trigger.id}/run`, {}, { Authorization: `Bearer ${buyer.apiKey}` })
+    assert.equal(trgRun.status, 200)
+    assert.equal(webhookEvents.length, 1)
+    assert.equal(webhookEvents[0].json.triggerId, trg.body.trigger.id)
+    assert.equal(webhookEvents[0].json.summary.changed, true)
+    assert.ok(webhookEvents[0].headers['x-switch406-signature'])
+
+    // 18F. Lean MCP profile (10 tools) + Batch predict.arb_scan + Python SDK smoke check
+    const leanMcp = await postJson(`${url}/mcp?profile=lean`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    assert.equal(leanMcp.body.result.tools.length, 10)
+    const leanNames = leanMcp.body.result.tools.map((t) => t.name)
+    assert.ok(leanNames.includes('proxy_x402'))
+    assert.ok(leanNames.includes('kv_state'))
+    assert.ok(leanNames.includes('manage_trigger'))
+
+    const arbBatch = await postJson(
+      `${url}/v1/batch`,
+      { items: [{ skill: 'predict.arb_scan', input: { q: 'fed', limit: 5 } }] },
+      { Authorization: `Bearer ${buyer.apiKey}` }
+    )
+    assert.equal(arbBatch.status, 200)
+    assert.equal(arbBatch.body.items[0].ok, true)
+
+    const pyDir = path.join(__dirname, '..', 'packages', 'python').replace(/\\/g, '/')
+    const pyOut = await new Promise((resolve, reject) => {
+      execFile(
+        'python',
+        ['-c', `import sys; sys.path.insert(0, '${pyDir}'); from switch406 import Switch406; c = Switch406(base_url='${url}'); reg = c.register('py-smoke'); print(reg['agentId'])`],
+        { encoding: 'utf8' },
+        (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
+      )
+    })
+    assert.match(pyOut, /^ag_[0-9a-f]{12}$/)
+
+    assert.equal(app.ledger.verifyInvariant().balanced, true)
+    assert.equal(app.ledger.verifyInvariant().driftNano, 0n)
+  } finally {
+    await app.close()
+    extServer.closeAllConnections?.()
+    await new Promise((r) => extServer.close(r))
   }
 })

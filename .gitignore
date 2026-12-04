@@ -5,3 +5,7 @@ data/
 *.tgz
 .DS_Store
 Thumbs.db
+__pycache__/
+*.py[cod]
+launch/
+DISTRIBUTION.md

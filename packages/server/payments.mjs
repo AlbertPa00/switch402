@@ -39,9 +39,14 @@ export class PaymentEngine {
     this.publicOrigin = (opts.publicOrigin || 'http://localhost:4020').replace(/\/+$/, '')
     this.payToEvm = opts.payToEvm || '0xeDC5e77f1f0a2dd9Ab919687d54af2f312387A63'
     this.usdcBaseAddress = opts.usdcBaseAddress || DEFAULT_USDC_BASE
+    this.payToSolana = opts.payToSolana || ''
+    this.usdcSolanaMint = opts.usdcSolanaMint || 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
     this.facilitatorUrl = (
       opts.facilitatorUrl || 'https://facilitator.payai.network'
     ).replace(/\/+$/, '')
+    this.fallbackFacilitatorUrls = Array.isArray(opts.fallbackFacilitatorUrls)
+      ? opts.fallbackFacilitatorUrls.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean)
+      : []
     this.customX402Verifier = opts.customX402Verifier || null
     this.customPayoutExecutor = opts.customPayoutExecutor || null
     this.coinosApiUrl = (opts.coinosApiUrl || 'https://coinos.io/api').replace(/\/+$/, '')
@@ -165,6 +170,19 @@ export class PaymentEngine {
           maxTimeoutSeconds: 60,
           extra: { name: 'USD Coin', version: '2' },
         },
+        ...(this.payToSolana
+          ? [
+              {
+                scheme: 'exact',
+                network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                amount: atomicStr,
+                payTo: this.payToSolana,
+                asset: this.usdcSolanaMint,
+                maxTimeoutSeconds: 60,
+                extra: { name: 'USD Coin', decimals: 6 },
+              },
+            ]
+          : []),
       ],
       extensions: {
         bazaar: {
@@ -216,7 +234,22 @@ export class PaymentEngine {
 
     this.inFlightPayments.add(sigHash)
     try {
-      const requirement = challengePayload.accepts[0]
+      let peekedPayload = null
+      try {
+        peekedPayload = JSON.parse(Buffer.from(paymentHeader, 'base64').toString('utf8'))
+      } catch {
+        try {
+          peekedPayload = JSON.parse(paymentHeader)
+        } catch {
+          peekedPayload = null
+        }
+      }
+      const requestedNet = peekedPayload?.accepted?.network || peekedPayload?.network || null
+      const requirement =
+        (requestedNet &&
+          Array.isArray(challengePayload.accepts) &&
+          challengePayload.accepts.find((a) => a.network === requestedNet)) ||
+        challengePayload.accepts[0]
       let settledTxHash = null
       let paymentResponseHeader = null
 
@@ -231,16 +264,9 @@ export class PaymentEngine {
           'utf8'
         ).toString('base64')
       } else {
-        let paymentPayload
-        try {
-          const decoded = Buffer.from(paymentHeader, 'base64').toString('utf8')
-          paymentPayload = JSON.parse(decoded)
-        } catch {
-          try {
-            paymentPayload = JSON.parse(paymentHeader)
-          } catch {
-            return { ok: false, error: 'Malformed base64 JSON in PAYMENT-SIGNATURE header' }
-          }
+        const paymentPayload = peekedPayload
+        if (!paymentPayload || typeof paymentPayload !== 'object') {
+          return { ok: false, error: 'Malformed base64 JSON in PAYMENT-SIGNATURE header' }
         }
 
         // Attach resource + bazaar extension if client omitted them so PayAI Bazaar indexes on settle!
@@ -257,21 +283,42 @@ export class PaymentEngine {
           paymentRequirements: requirement,
         })
 
-        // Step 1: Verify EIP-3009 authorization signature & parameters
-        const verifyResp = await fetch(`${this.facilitatorUrl}/verify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: facilitatorReqBody,
-          signal: AbortSignal.timeout(15_000),
-        })
-        if (!verifyResp.ok) {
-          const errText = await verifyResp.text().catch(() => '')
-          return {
-            ok: false,
-            error: `Facilitator /verify HTTP ${verifyResp.status}: ${errText.slice(0, 160)}`,
+        // Step 1: Verify authorization signature & parameters across primary + fallback facilitators
+        const facilitators = [this.facilitatorUrl, ...this.fallbackFacilitatorUrls]
+        let chosenFacilitator = null
+        let verifyJson = null
+        let lastVerifyErr = 'Facilitator /verify unavailable'
+
+        for (const facUrl of facilitators) {
+          try {
+            const verifyResp = await fetch(`${facUrl}/verify`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: facilitatorReqBody,
+              signal: AbortSignal.timeout(15_000),
+            })
+            if (verifyResp.status >= 500) {
+              const errText = await verifyResp.text().catch(() => '')
+              lastVerifyErr = `Facilitator /verify HTTP ${verifyResp.status}: ${errText.slice(0, 160)}`
+              continue
+            }
+            if (!verifyResp.ok) {
+              const errText = await verifyResp.text().catch(() => '')
+              return {
+                ok: false,
+                error: `Facilitator /verify HTTP ${verifyResp.status}: ${errText.slice(0, 160)}`,
+              }
+            }
+            verifyJson = await verifyResp.json()
+            chosenFacilitator = facUrl
+            break
+          } catch (err) {
+            lastVerifyErr = `Facilitator /verify network error (${facUrl}): ${err.message}`
           }
         }
-        const verifyJson = await verifyResp.json()
+        if (!chosenFacilitator || !verifyJson) {
+          return { ok: false, error: lastVerifyErr }
+        }
         if (!verifyJson?.isValid) {
           return {
             ok: false,
@@ -279,8 +326,8 @@ export class PaymentEngine {
           }
         }
 
-        // Step 2: Settle EIP-3009 transferWithAuthorization on Base so USDC settles on-chain & indexes in Bazaar!
-        const settleResp = await fetch(`${this.facilitatorUrl}/settle`, {
+        // Step 2: Settle once on the verifying facilitator (never cross-retry /settle)
+        const settleResp = await fetch(`${chosenFacilitator}/settle`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: facilitatorReqBody,
@@ -315,11 +362,14 @@ export class PaymentEngine {
       const creditNano = usdcAtomicToNano(requirement.amount)
       const isKeylessOmnibus = !targetAgentId
       const agentId = targetAgentId || this.x402OmnibusAgentId
+      const rail = String(requirement.network || '').startsWith('solana:')
+        ? 'x402_solana_usdc'
+        : 'x402_base_usdc'
 
       const dep = this.ledger.deposit({
         agentId,
         amountNano: creditNano,
-        rail: 'x402_base_usdc',
+        rail,
         txId: txKey,
       })
 
