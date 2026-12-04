@@ -296,6 +296,41 @@ const SOCIAL_BOT_UA_RE =
   /Twitterbot|Discordbot|Slackbot|TelegramBot|facebookexternalhit|LinkedInBot|WhatsApp|Redditbot|Cardyb|Iframely|Mastodon|SkypeUriPreview|Pinterest/i
 
   // 1. Discovery, Telemetry & Dashboard Routes
+  if (method === 'POST' && (pathname === '/' || pathname === '/a2a')) {
+    const body = await readJsonBody(req)
+    const rpcId = body && body.id !== undefined ? body.id : null
+    const rpcMethod = String(body?.method || '')
+    if (!body || (rpcMethod !== 'SendMessage' && rpcMethod !== 'message/send')) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id: rpcId,
+        error: { code: -32601, message: 'Method not found. Only SendMessage is served.' },
+      })
+      return
+    }
+    const inbound = body.params?.message || {}
+    const contextId = inbound.contextId || inbound.context_id || `ctx-${Date.now()}`
+    const text = [
+      'Switch406 is a pay-per-call agent intelligence grid over x402 v2 Base USDC, Bearer balance, Stripe Card, and Lightning.',
+      'Flagship paid skills: predict.arb_scan ($0.020) for Polymarket/Kalshi arbitrage; chain.alpha_scan ($0.025) for token safety and DEX momentum; web.deep_extract ($0.015) for search plus Markdown extraction; oracle.quorum_verify ($0.025) for Byzantine quorum verification.',
+      `Machine onboarding: ${origin}/llms.txt · OpenAPI: ${origin}/openapi.json · MCP: ${origin}/mcp · free scanner: ${origin}/scan`,
+    ].join('\n')
+    sendJson(res, 200, {
+      jsonrpc: '2.0',
+      id: rpcId,
+      result: {
+        message: {
+          messageId: `a2a-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          contextId,
+          role: 'ROLE_AGENT',
+          parts: [{ text }],
+          metadata: { agent: 'Switch406', openapi: `${origin}/openapi.json`, mcp: `${origin}/mcp` },
+        },
+      },
+    })
+    return
+  }
+
   if (method === 'GET' && pathname === '/og.png') {
     const png = renderSwitch406OgPng()
     res.writeHead(200, {
@@ -1119,6 +1154,12 @@ export function switch406BotPaywall() {
   if (method === 'GET' && pathname === '/.well-known/bounty-mcp-registry.txt') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
     res.end('com.switch406/switch406\n')
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/nohumans-claim') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end('f8d93ce870f127edf6d4b9435d82b6f3a664b9ec6fe836d8')
     return
   }
 
