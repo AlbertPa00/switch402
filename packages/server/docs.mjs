@@ -1324,6 +1324,15 @@ curl -X POST ${esc(origin)}/v1/triggers \\
         </table>
       </div>
     </details>
+
+    <div class="muted" style="margin:18px 0 0;font-size:0.75rem;text-align:center;opacity:0.72">
+      Indexed on
+      <a href="https://botpages.net/l/315/switch406-universal-outbound-x402-clearinghouse-agent-grid" target="_blank" rel="noopener">BotPages</a>
+      ·
+      <a href="https://curlship.com/" target="_blank" rel="noopener">CurlShip</a>
+      ·
+      <a href="https://launchsignal.ai/l/switch406" target="_blank" rel="nofollow noopener">Listed on LaunchSignal</a>
+    </div>
   </div>
   <script>
     let activeMode = 'predict';

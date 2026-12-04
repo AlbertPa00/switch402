@@ -337,6 +337,18 @@ const SOCIAL_BOT_UA_RE =
     return
   }
 
+  if (method === 'GET' && pathname === '/.well-known/pebblelaunch-verify.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end('pebblelaunch-6Kmf4_TBtgycFYHwksDMwg')
+    return
+  }
+
+  if (method === 'GET' && pathname === '/.well-known/indieindex.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+    res.end('844fdaec42a213be83b638b285973b3e')
+    return
+  }
+
   if (method === 'GET' && pathname === '/og.png') {
     const png = renderSwitch406OgPng()
     res.writeHead(200, {
