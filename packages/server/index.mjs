@@ -331,6 +331,12 @@ const SOCIAL_BOT_UA_RE =
     return
   }
 
+  if (method === 'GET' && pathname === '/1b9ae7d5e35b5c427f6acf70f5f375fd.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' })
+    res.end('1b9ae7d5e35b5c427f6acf70f5f375fd')
+    return
+  }
+
   if (method === 'GET' && pathname === '/og.png') {
     const png = renderSwitch406OgPng()
     res.writeHead(200, {
