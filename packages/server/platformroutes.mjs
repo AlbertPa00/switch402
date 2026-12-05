@@ -11,6 +11,7 @@ import { assertSafePublicUrl } from './upstream.mjs'
 import { renderWatchtowerBadgeSvg } from './watchtower.mjs'
 
 const BATCH_SKILLS = new Set([
+  'token.verdict',
   'chain.alpha_scan',
   'predict.arb_scan',
   'web.fetch_markdown',
@@ -644,18 +645,32 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
       return true
     }
 
-    const credit = await payments.verifyAndCreditX402({
+    const verification = await payments.verifyX402({
       paymentHeader: String(paymentSig),
       challengePayload: challenge.body,
       targetAgentId: null,
     })
-    if (!credit.ok) {
-      helpers.sendJson(res, 402, { error: credit.error }, challenge.headers)
+    if (!verification.ok) {
+      helpers.sendJson(res, 402, { error: verification.error }, challenge.headers)
       return true
     }
 
+    let sessionAccount = null
+    let sub = null
+    let credit = null
     try {
-      const sessionAccount = ledger.createSessionAccount({ name: 'x402 stream pass' })
+      sessionAccount = ledger.createSessionAccount({ name: 'x402 stream pass' })
+      const ttlHours = Math.min(Math.max(Number(body.ttlHours || 24), 1), 168)
+      sub = ledger.createSubKey({
+        parentAgentId: sessionAccount.agentId,
+        label: 'x402 stream pass',
+        maxPerCallUsd: body.maxPerCallUsd ?? null,
+        maxDailyUsd: amountNum.toFixed(6),
+        allowedCapabilities: ['*'],
+        ttlHours,
+      })
+      credit = await payments.settleX402Payment(verification)
+      if (!credit.ok) throw new Error(credit.error)
       ledger.transferWithFee({
         fromAgentId: credit.agentId,
         toAgentId: sessionAccount.agentId,
@@ -665,15 +680,6 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
         capability: 'x402.stream_session',
         memo: 'Keyless stream-pass seed transfer',
         countAsVolume: false,
-      })
-      const ttlHours = Math.min(Math.max(Number(body.ttlHours || 24), 1), 168)
-      const sub = ledger.createSubKey({
-        parentAgentId: sessionAccount.agentId,
-        label: 'x402 stream pass',
-        maxPerCallUsd: body.maxPerCallUsd ?? null,
-        maxDailyUsd: amountNum.toFixed(6),
-        allowedCapabilities: ['*'],
-        ttlHours,
       })
       helpers.sendJson(
         res,
@@ -698,8 +704,17 @@ export async function handlePlatformRoutes(req, res, ctx, helpers) {
         }
       )
     } catch (err) {
-      ledger.sweepAccountSpendableToTreasury(credit.agentId)
-      helpers.sendJson(res, 502, { error: `x402 payment settled but session creation failed: ${err.message}` })
+      if (!verification.settled) payments.abandonX402Payment(verification)
+      if (!credit?.ok && sessionAccount && sub) {
+        try {
+          ledger.revokeSubKey({ parentAgentId: sessionAccount.agentId, subKeyId: sub.subKeyId })
+        } catch {}
+      }
+      helpers.sendJson(res, 502, {
+        error: verification.settled
+          ? `x402 payment settled but session creation failed: ${err.message}`
+          : `x402 payment was NOT settled; session creation failed: ${err.message}`,
+      })
     }
     return true
   }

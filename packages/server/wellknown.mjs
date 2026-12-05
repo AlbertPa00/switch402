@@ -9,6 +9,8 @@ const STATIC_TEXT_PROOFS = {
   '/.well-known/agentpeering-verify': 'ap-verify-d5c6afb26f3c9e6033427b13ad5013fb',
   '/.well-known/appside-mcp.txt':
     'appside-mcp=0bad37e3ac5b1e270e75e3d6d5f5f05ee4d1ddb0cd3864c1cd48fcf626021879',
+  '/.well-known/lockzone-trials':
+    '58847030f927c06c4299067b50581d6b4ca01d1dbe1b46149fa9c1c6874bf0ae',
 }
 
 export function getStaticWellKnownText(pathname) {

@@ -15,9 +15,11 @@ export function buildLlmsTxt(origin, payToEvm, opts = {}) {
   return `# Switch406 — Pre-Trade Intelligence & Payment Rails for On-Chain Agents
 > The pre-trade stack for trading agents: token verdicts, safety scans, quotes and screening — paid per call in USDC, no account, the payment is the auth.
 > Flagship: token.verdict ($0.01/call) — letter grade + one-line verdict + safety/momentum scores for any Base, Solana, ETH, Arb or BSC token. Use before every swap. $0.00 charged if no on-chain data exists.
-> Execution: token.route ($0.005/call) — verdict-checked swap routes with ready-to-sign 0x calldata. REFUSES tokens graded D/F or honeypot-flagged. Non-custodial: your wallet signs; disclosed route fee in bps. Chains: base, ethereum, arbitrum, bsc.
+${opts.zeroXEnabled
+    ? '> Execution: token.route ($0.005/call) — verdict-checked swap routes with ready-to-sign 0x calldata. REFUSES tokens graded D/F or honeypot-flagged. Non-custodial: your wallet signs; disclosed route fee in bps. Chains: base, ethereum, arbitrum, bsc.'
+    : '> Execution: token.route is not advertised on this deployment until ZEROX_API_KEY is configured; use token.verdict for pre-trade checks.'}
 > Pay per call keylessly via x402 v2 (Base USDC) — or prepaid balance for high-frequency fleets.
-> Guarantee: Zero-Result Auto-Refund — verdicts with no data and searches with 0 results are never charged.
+> Guarantee: x402 is verified before execution but settled only after successful output — verdicts with no data and searches with 0 results are never captured.
 > Publish any local script or API to a hosted paywalled URL + MCP server in 30s and keep ${keepPct}%.
 > Earn 15% of platform fees forever on every agent you refer (?ref=ag_xxx).
 
@@ -30,7 +32,7 @@ ${origin}
 - Full endpoint text dump: ${origin}/llms-full.txt
 - x402 payment discovery: ${origin}/.well-known/x402 and ${origin}/.well-known/x402.json
 - A2A agent card: ${origin}/.well-known/agent.json (also /.well-known/agent-card.json)
-- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp (or POST ${origin}/mcp?profile=lean for crisp 10-tool agent context) — manifest at ${origin}/.well-known/mcp.json
+- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp?profile=lean for a focused 8-9 tool context, or POST ${origin}/mcp?profile=full for the full economy OS — manifest at ${origin}/.well-known/mcp.json. Paid MCP tools accept transport Bearer keys or per-call x402 PAYMENT-SIGNATURE; unauthenticated flagship tools include a small IP-limited real-data trial.
 - Zero-dependency Python SDK: pip install switch406 (packages/python) | Node CLI/MCP: npx switch402-mcp
 - Free interactive API testers: ${origin}/scan and ${origin}/x402-tester — live ledger stats: ${origin}/health
 
@@ -78,7 +80,8 @@ ${origin}
 - Notarized Intelligence Cache (approximately 50% off, typically <5ms after first paid scan):
   POST ${origin}/v1/fast/chain.alpha_scan      {"address":"0x...","chain":"base"}
   POST ${origin}/v1/fast/predict.arb_scan      {"q":"fed","limit":10}
-  Or call /v1/act/<skill> with header X-Max-Age-Sec: 60. Cache hits include outputSha256 + sourceReceiptId.
+  Or call /v1/act/<skill> with header X-Max-Age-Sec: 60. Cache hits include outputSha256 + sourceReceiptId + ETag; polling /v1/fast/<skill> with If-None-Match returns 304 Not Modified free of charge.
+- Token-efficient output mode: append ?format=compact (or X-Response-Format: compact) to token.verdict, chain.alpha_scan, or predict.arb_scan calls for decision-ready JSON without verbose raw detail.
 - Keyless x402 Stream Pass (1 Base USDC tx -> many zero-latency Bearer calls):
   POST ${origin}/v1/sessions/x402?amountUsd=0.25   (send PAYMENT-SIGNATURE; response returns sessionKey + X-Switch402-Session-Key)
 - Wallet-Scoped Encrypted KV + Atomic CAS Locks:
@@ -104,7 +107,7 @@ ${origin}
   POST ${origin}/v1/agents/register  {"name": "my-agent"}
   -> Returns {"agentId": "ag_...", "apiKey": "ag_live_...", "referralUrlParam": "?ref=ag_..."}
 - Keyless Per-Call x402 (Zero Registration):
-  Call POST ${origin}/v1/act/<skill> -> receive HTTP 402 + PAYMENT-REQUIRED (Base USDC eip155:8453 to ${payToEvm}) -> re-send with PAYMENT-SIGNATURE.
+  Call POST ${origin}/v1/act/<skill> -> receive HTTP 402 + PAYMENT-REQUIRED (Base USDC eip155:8453 to ${payToEvm}) -> re-send with PAYMENT-SIGNATURE. First-party skills verify the authorization before execution and capture it only after successful non-empty output.
 - Bitcoin Lightning Top-Up ($0.005+ / 5+ sats, self-verifying):
   POST ${origin}/v1/wallet/deposit/lightning          {"amountUsd": 0.10}
   POST ${origin}/v1/wallet/deposit/lightning/verify   {"invoiceId": "lninv_..."}
@@ -1178,7 +1181,7 @@ curl ${esc(origin)}/q/base+usdc+yield
 # Grounded OpenAI SDK (:predict, :alpha, :web):
 export OPENAI_BASE_URL=${esc(origin)}/v1
 
-# Add Lean 10-tool Remote MCP to Claude Code:
+# Add focused lean Remote MCP to Claude Code:
 claude mcp add --transport http switch406 "${esc(origin)}/mcp?profile=lean"</pre>
       </div>
 

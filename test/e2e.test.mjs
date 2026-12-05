@@ -352,6 +352,24 @@ test('3. Multi-rail payments: x402 v2 keyless call, replay block, Lightning HMAC
     })
     assert.equal(replay.status, 402)
 
+    // 3C2. Keyless x402 execution failure is verify-only: no facilitator capture/internal deposit occurs
+    const depositedBeforeFailedCall = app.ledger.totalDepositedNano
+    const originalExecuteSkill = app.house.executeSkill
+    app.house.executeSkill = async () => {
+      throw new Error('0 results — simulated upstream no-data case')
+    }
+    const failedPaid = await fetch(`${url}/v1/act/util.sha256`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'PAYMENT-SIGNATURE': 'valid_sig_failure_not_settled',
+      },
+      body: JSON.stringify({ text: 'x402-magic' }),
+    })
+    app.house.executeSkill = originalExecuteSkill
+    assert.equal(failedPaid.status, 502)
+    assert.equal(app.ledger.totalDepositedNano, depositedBeforeFailedCall)
+
     // 3D. Register Ed25519-bound agent, deposit via Lightning HMAC webhook, and test signed withdrawal
     const id = generateAgentIdentity()
     const reg = (
@@ -515,7 +533,7 @@ test('4. Meta-MCP stdio server full JSON-RPC handshake & live capability executi
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
     const listRes = await waitForId(2)
-    assert.equal(listRes.result.tools.length, 25)
+    assert.equal(listRes.result.tools.length, 31)
     assert.ok(listRes.result.tools.some((t) => t.name === 'predict_arb_scan'))
     assert.ok(listRes.result.tools.some((t) => t.name === 'dispatch_intent'))
 
@@ -2502,10 +2520,10 @@ test('16. Autonomous Agent Economy OS: scoped ag_sub_* firewall, EdDSA FICO Pass
     const expMwJs = await fetch(`${url}/v1/paywall/express-middleware.mjs?handle=news&skill=read`).then((r) => r.text())
     assert.match(expMwJs, /switch406BotPaywall/)
 
-    const mcpTools = await postJson(`${url}/mcp`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    const mcpTools = await postJson(`${url}/mcp?profile=full`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     const toolNames = mcpTools.body.result.tools.map((t) => t.name)
     for (const expectedTool of ['create_subkey', 'get_agent_passport', 'create_escrow', 'deliver_escrow', 'dispatch_intent']) {
-      assert.ok(toolNames.includes(expectedTool), `Remote MCP missing ${expectedTool}`)
+      assert.ok(toolNames.includes(expectedTool), `Remote MCP full profile missing ${expectedTool}`)
     }
 
     assert.equal(app.ledger.verifyInvariant().balanced, true)
@@ -2840,6 +2858,14 @@ test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana
     const cachedFast = await postJson(`${url}/v1/fast/chain.alpha_scan`, { address: '0x111', chain: 'base' }, { 'PAYMENT-SIGNATURE': 'fast_paid_cached' })
     assert.equal(cachedFast.status, 200)
     assert.equal(cachedFast.body.mode, 'notarized_cache_hit')
+    const cacheEtag = cachedFast.headers['etag'] || cachedFast.headers.get?.('etag')
+    assert.ok(cacheEtag)
+    const notModified = await fetch(`${url}/v1/fast/chain.alpha_scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'If-None-Match': cacheEtag },
+      body: JSON.stringify({ address: '0x111', chain: 'base' }),
+    })
+    assert.equal(notModified.status, 304)
     houseOffline = false
 
     // 18C. Outbound x402 proxy: price ceiling rejection ($0 charged) + scoped ag_sub_* settlement with EIP-3009 signature
@@ -2911,13 +2937,48 @@ test('18. World-scale clearinghouse: EIP-3009 signer, outbound /v1/proxy, Solana
     assert.equal(webhookEvents[0].json.summary.changed, true)
     assert.ok(webhookEvents[0].headers['x-switch406-signature'])
 
-    // 18F. Lean MCP profile (10 tools) + Batch predict.arb_scan + Python SDK smoke check
+    // 18F. Lean MCP profile (8 focused tools) + Batch predict.arb_scan + Python SDK smoke check
     const leanMcp = await postJson(`${url}/mcp?profile=lean`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     assert.equal(leanMcp.body.result.tools.length, 8)
     const leanNames = leanMcp.body.result.tools.map((t) => t.name)
-    assert.ok(leanNames.includes('token_verdict'))
-    assert.ok(leanNames.includes('proxy_x402'))
-    assert.ok(leanNames.includes('manage_trigger'))
+    for (const expectedTool of ['register_agent', 'token_verdict', 'alpha_scan', 'deep_extract', 'web_read', 'predict_arb_scan', 'act', 'wallet_status']) {
+      assert.ok(leanNames.includes(expectedTool), `Lean MCP missing ${expectedTool}`)
+    }
+    assert.ok(!leanNames.includes('proxy_x402'))
+    assert.ok(!leanNames.includes('manage_trigger'))
+    assert.ok(leanMcp.body.result.tools.every((t) => !t.inputSchema?.properties?.apiKey), 'Lean schemas should prefer transport auth over apiKey arguments')
+
+    // Keyless remote MCP activation: flagship tools return real trial output instead of an auth deadlock,
+    // and the same endpoint accepts per-call x402 via PAYMENT-SIGNATURE.
+    const mcpTrial = await postJson(`${url}/mcp?profile=lean`, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'predict_arb_scan', arguments: { q: 'fed', limit: 5 } },
+    })
+    assert.equal(mcpTrial.status, 200)
+    assert.equal(mcpTrial.body.result.isError, undefined)
+    const mcpTrialPayload = JSON.parse(mcpTrial.body.result.content[0].text)
+    assert.equal(mcpTrialPayload.ok, true)
+    assert.equal(mcpTrialPayload.mode, 'free_trial')
+    assert.equal(mcpTrialPayload.costUsd, '0.000000')
+    assert.ok(mcpTrialPayload.output.crossVenueMatches.length > 0)
+
+    const mcpPaid = await postJson(
+      `${url}/mcp?profile=lean`,
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'predict_arb_scan', arguments: { q: 'cpi', limit: 5 } },
+      },
+      { 'PAYMENT-SIGNATURE': 'mcp_paid_1' }
+    )
+    assert.equal(mcpPaid.status, 200)
+    const mcpPaidPayload = JSON.parse(mcpPaid.body.result.content[0].text)
+    assert.equal(mcpPaidPayload.ok, true)
+    assert.ok(mcpPaidPayload.receiptId)
+    assert.ok(Number(mcpPaidPayload.costUsd) > 0)
 
     const arbBatch = await postJson(
       `${url}/v1/batch`,
@@ -2999,6 +3060,12 @@ test('19. Promotion readiness: /og.png 1200x630 PNG, Twitterbot unfurl HTML vs J
     assert.match(apiRootResp.headers.get('content-type') || '', /application\/json/)
     const apiRoot = await apiRootResp.json()
     assert.equal(apiRoot.service, 'Switch406')
+
+    const markdownRootResp = await fetch(`${url}/`, { headers: { Accept: 'text/markdown, text/html, */*', 'User-Agent': 'coding-agent/1.0' } })
+    assert.match(markdownRootResp.headers.get('content-type') || '', /text\/markdown/)
+    assert.match(markdownRootResp.headers.get('vary') || '', /Accept/i)
+    const markdownRoot = await markdownRootResp.text()
+    assert.match(markdownRoot, /Switch406/)
 
     // 19C. Same-origin /v1/proxy works with empty proxySignerKey; external 402 returns standby preflight quote with $0 charged
     const buyer = (await postJson(`${url}/v1/agents/register`, { name: 't19-buyer' })).body

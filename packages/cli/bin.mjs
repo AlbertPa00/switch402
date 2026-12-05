@@ -329,11 +329,11 @@ async function main() {
 
     attachWorkerEventLogs(worker, serverUrl, apiKey, () => {
       console.log(`
-[switch402] CREATOR PAYWALL LIVE! Keep 90% of every call (x402 Base USDC + Card + Lightning):
+[switch402] CREATOR PAYWALL LIVE! Keep 90% of every call (x402 Base USDC + Lightning):
   Storefront UI:  ${serverUrl}/s/@${cleanHandle}
   Paywall API:    POST ${serverUrl}/s/@${cleanHandle}/${cleanSkill}  ($${priceUsd}/call)
   Hosted MCP:     POST ${serverUrl}/s/@${cleanHandle}/mcp
-  Card Top-Up:    ${serverUrl}/topup
+  Top-Up:         ${serverUrl}/topup
 
 Quick test:
   curl -X POST ${serverUrl}/s/@${cleanHandle}/${cleanSkill} -H "Content-Type: application/json" -d '{"hello":"world"}'

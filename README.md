@@ -31,6 +31,8 @@
 | Endpoint | What it does | Buyer price |
 |---|---|---|
 | `GET /r/<url>` · `GET /q/<query>` | Zero-SDK Markdown reader & multi-page deep search (`3` free calls/IP/24h, then x402) | `$0.008` / `$0.015` |
+| `POST /v1/act/token.verdict` | Pre-trade A–F token verdict with safety/momentum scores, liquidity & honeypot flags (`no data = $0`) | `$0.010`/call |
+| `POST /v1/act/token.route` | Verdict-gated swap calldata when server swap routing is configured; refuses D/F/honeypot tokens | `$0.005`/call |
 | `POST /v1/act/predict.arb_scan` | Live Polymarket + Kalshi Dutch-book deviations, cross-venue spreads & wide spreads | `$0.020`/call |
 | `POST /v1/act/chain.alpha_scan` | Multi-chain (Base, Solana, ETH, Arb, BSC) rug/honeypot, DEX velocity & safety score | `$0.025`/call |
 | `POST /v1/act/web.deep_extract` | Multi-provider web search + top-3 clean Markdown extraction (`0 pages = $0`) | `$0.015`/call |
@@ -44,11 +46,13 @@
 
 ## Quickstart
 
-### 1. Remote MCP (10-Tool Lean Context Profile — Recommended for Claude Code / Cursor)
+### 1. Remote MCP (Focused Lean Context Profile — Recommended for Claude Code / Cursor)
 
 ```bash
 claude mcp add --transport http switch406 "https://switch406.com/mcp?profile=lean"
 ```
+
+The lean profile exposes only the high-signal intelligence tools (`token_verdict`, `alpha_scan`, `predict_arb_scan`, `deep_extract`, `web_read`, `act`, `wallet_status`, plus registration; `token_route` appears automatically when swap routing is configured). Use `?profile=full` for the complete Agent Economy OS. Remote MCP accepts `Authorization: Bearer <ag_live/ag_sub>` on the transport or per-call x402 `PAYMENT-SIGNATURE`; unauthenticated flagship calls include a small IP-limited real-data trial.
 
 Or run locally via zero-dependency npm stdio MCP (`switch402-mcp`):
 
@@ -86,6 +90,8 @@ curl -i -X POST https://switch406.com/v1/act/chain.alpha_scan \
   -H 'Content-Type: application/json' \
   -d '{"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}'
 # Step 2: Re-send with signed PAYMENT-SIGNATURE header
+# First-party skills verify before execution and capture on-chain only after successful output;
+# no-data/zero-result failures are never settled.
 ```
 
 ### 5. Local Development & Full E2E Suite

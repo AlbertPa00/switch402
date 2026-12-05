@@ -93,6 +93,8 @@ export class NanoLedger {
     this.subKeyHashIndex = new Map()
     /** @type {Map<string, { agentId: string, amountNano: bigint, kind: string, subKeyId: string|null, createdAt: number }>} */
     this.reservations = new Map()
+    /** @type {Map<string, bigint>} reservationId -> final consumed cost for keyless x402 dust accounting */
+    this.reservationCharges = new Map()
     /** @type {Set<string>} idempotency keys for external deposits/txs */
     this.processedTxIds = new Set()
 
@@ -1394,6 +1396,9 @@ export class NanoLedger {
       // Strict cap: a seller or upstream call can NEVER charge above the buyer's upfront reservation!
       const finalCost = requestedCostNano > rsv.amountNano ? rsv.amountNano : requestedCostNano
       const refund = rsv.amountNano - finalCost
+      if (buyer.id === 'ag_x402_omnibus') {
+        this.reservationCharges.set(reservationId, finalCost)
+      }
       this.reservations.delete(reservationId)
       buyer.reservedNano -= rsv.amountNano
       buyer.spendableNano += refund

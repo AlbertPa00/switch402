@@ -215,10 +215,15 @@ export class PaymentEngine {
   }
 
   /**
-   * Verify AND settle an incoming `PAYMENT-SIGNATURE` / `X-PAYMENT` header via Facilitator,
-   * guarded by an in-flight mutex + ledger txId idempotency check.
+   * Verify an incoming `PAYMENT-SIGNATURE` / `X-PAYMENT` header WITHOUT settling it.
+   *
+   * x402's safe resource-server order is verify -> execute -> settle. The returned
+   * verification object keeps the payment-header hash locked in-flight so the same
+   * authorization cannot be raced concurrently; callers must exactly one of:
+   *   - `settleX402Payment(verification)` after successful execution, or
+   *   - `abandonX402Payment(verification)` when execution fails/no result is produced.
    */
-  async verifyAndCreditX402({ paymentHeader, challengePayload, targetAgentId = null }) {
+  async verifyX402({ paymentHeader, challengePayload, targetAgentId = null }) {
     if (!paymentHeader) return { ok: false, error: 'Missing payment header' }
 
     const sigHash = sha256Hex(paymentHeader)
@@ -230,46 +235,49 @@ export class PaymentEngine {
     }
 
     this.inFlightPayments.add(sigHash)
+    const fail = (error) => {
+      this.inFlightPayments.delete(sigHash)
+      return { ok: false, error }
+    }
+
     try {
-      let peekedPayload = null
+      let paymentPayload = null
       try {
-        peekedPayload = JSON.parse(Buffer.from(paymentHeader, 'base64').toString('utf8'))
+        paymentPayload = JSON.parse(Buffer.from(paymentHeader, 'base64').toString('utf8'))
       } catch {
         try {
-          peekedPayload = JSON.parse(paymentHeader)
+          paymentPayload = JSON.parse(paymentHeader)
         } catch {
-          peekedPayload = null
+          paymentPayload = null
         }
       }
       const payerAddress =
-        peekedPayload?.payload?.authorization?.from ||
-        peekedPayload?.payload?.from ||
-        peekedPayload?.payload?.payer ||
-        peekedPayload?.payer ||
+        paymentPayload?.payload?.authorization?.from ||
+        paymentPayload?.payload?.from ||
+        paymentPayload?.payload?.payer ||
+        paymentPayload?.payer ||
         null
-      const requestedNet = peekedPayload?.accepted?.network || peekedPayload?.network || null
+      const requestedNet = paymentPayload?.accepted?.network || paymentPayload?.network || null
       const requirement =
         (requestedNet &&
           Array.isArray(challengePayload.accepts) &&
           challengePayload.accepts.find((a) => a.network === requestedNet)) ||
-        challengePayload.accepts[0]
-      let settledTxHash = null
-      let paymentResponseHeader = null
+        challengePayload.accepts?.[0]
+      if (!requirement) return fail('x402 challenge has no payable accepts entry')
+
+      let customVerification = null
+      let chosenFacilitator = null
+      let facilitatorReqBody = null
 
       if (this.customX402Verifier) {
         const res = await this.customX402Verifier(paymentHeader, requirement)
         if (!res?.isValid || res?.settled === false) {
-          return { ok: false, error: res?.invalidReason || 'Invalid or unsettled x402 signature' }
+          return fail(res?.invalidReason || 'Invalid or unsettled x402 signature')
         }
-        settledTxHash = res.txHash || sigHash
-        paymentResponseHeader = Buffer.from(
-          JSON.stringify({ success: true, transaction: settledTxHash, network: requirement.network }),
-          'utf8'
-        ).toString('base64')
+        customVerification = res
       } else {
-        const paymentPayload = peekedPayload
         if (!paymentPayload || typeof paymentPayload !== 'object') {
-          return { ok: false, error: 'Malformed base64 JSON in PAYMENT-SIGNATURE header' }
+          return fail('Malformed base64 JSON in PAYMENT-SIGNATURE header')
         }
 
         // Attach resource + bazaar extension if client omitted them so PayAI Bazaar indexes on settle!
@@ -280,15 +288,14 @@ export class PaymentEngine {
           paymentPayload.extensions = challengePayload.extensions
         }
 
-        const facilitatorReqBody = JSON.stringify({
+        facilitatorReqBody = JSON.stringify({
           x402Version: paymentPayload.x402Version || 2,
           paymentPayload,
           paymentRequirements: requirement,
         })
 
-        // Step 1: Verify authorization signature & parameters across primary + fallback facilitators
+        // Verify authorization signature & parameters across primary + fallback facilitators.
         const facilitators = [this.facilitatorUrl, ...this.fallbackFacilitatorUrls]
-        let chosenFacilitator = null
         let verifyJson = null
         let lastVerifyErr = 'Facilitator /verify unavailable'
 
@@ -307,10 +314,7 @@ export class PaymentEngine {
             }
             if (!verifyResp.ok) {
               const errText = await verifyResp.text().catch(() => '')
-              return {
-                ok: false,
-                error: `Facilitator /verify HTTP ${verifyResp.status}: ${errText.slice(0, 160)}`,
-              }
+              return fail(`Facilitator /verify HTTP ${verifyResp.status}: ${errText.slice(0, 160)}`)
             }
             verifyJson = await verifyResp.json()
             chosenFacilitator = facUrl
@@ -320,20 +324,98 @@ export class PaymentEngine {
           }
         }
         if (!chosenFacilitator || !verifyJson) {
-          return { ok: false, error: lastVerifyErr }
+          return fail(lastVerifyErr)
         }
         if (!verifyJson?.isValid) {
-          return {
-            ok: false,
-            error: verifyJson?.invalidReason || 'Invalid x402 payment signature',
-          }
+          return fail(verifyJson?.invalidReason || 'Invalid x402 payment signature')
         }
+        customVerification = verifyJson
+      }
 
-        // Step 2: Settle once on the verifying facilitator (never cross-retry /settle)
-        const settleResp = await fetch(`${chosenFacilitator}/settle`, {
+      const creditNano = usdcAtomicToNano(requirement.amount)
+      const isKeylessOmnibus = !targetAgentId
+      const agentId = targetAgentId || this.x402OmnibusAgentId
+      const rail = String(requirement.network || '').startsWith('solana:')
+        ? 'x402_solana_usdc'
+        : 'x402_base_usdc'
+
+      return {
+        ok: true,
+        verifiedOnly: true,
+        settled: false,
+        sigHash,
+        paymentPayload,
+        requirement,
+        facilitatorReqBody,
+        chosenFacilitator,
+        customVerification,
+        agentId,
+        isKeylessOmnibus,
+        creditedNano: creditNano,
+        creditedUsd: nanoToUsd(creditNano),
+        payerKey: payerAddress ? `w:${String(payerAddress).toLowerCase()}` : null,
+        rail,
+      }
+    } catch (err) {
+      return fail(`x402 verification failed: ${err.message}`)
+    }
+  }
+
+  /** Release a verified-but-unsettled x402 payment after failed/zero-result execution. */
+  abandonX402Payment(verification) {
+    if (!verification?.sigHash) return false
+    verification.abandoned = true
+    this.inFlightPayments.delete(verification.sigHash)
+    return true
+  }
+
+  /**
+   * Settle a previously verified x402 payment and credit the internal ledger only
+   * after the facilitator confirms settlement. The deposit idempotency key is the
+   * payment-header hash, making replay protection durable across restarts.
+   */
+  async settleX402Payment(verification) {
+    if (!verification?.ok || !verification?.sigHash) {
+      return { ok: false, error: 'Missing verified x402 payment object' }
+    }
+    if (verification.settled) {
+      return {
+        ok: true,
+        agentId: verification.agentId,
+        isKeylessOmnibus: verification.isKeylessOmnibus,
+        creditedNano: verification.creditedNano,
+        creditedUsd: verification.creditedUsd,
+        txId: verification.txId,
+        payerKey: verification.payerKey,
+        paymentResponseHeader: verification.paymentResponseHeader,
+      }
+    }
+
+    const sigHash = verification.sigHash
+    if (!this.inFlightPayments.has(sigHash)) {
+      return { ok: false, error: 'x402 verification is no longer active (already settled or abandoned)' }
+    }
+    if (this.ledger.processedTxIds.has(`x402:${sigHash}`)) {
+      this.inFlightPayments.delete(sigHash)
+      return { ok: false, error: 'Replay detected: x402 payment already consumed' }
+    }
+
+    try {
+      let settledTxHash = null
+      let paymentResponseHeader = null
+
+      if (this.customX402Verifier) {
+        settledTxHash = verification.customVerification?.txHash || sigHash
+        paymentResponseHeader = Buffer.from(
+          JSON.stringify({ success: true, transaction: settledTxHash, network: verification.requirement.network }),
+          'utf8'
+        ).toString('base64')
+      } else {
+        // Settle once on the verifying facilitator (never cross-retry /settle).
+        const settleResp = await fetch(`${verification.chosenFacilitator}/settle`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: facilitatorReqBody,
+          body: verification.facilitatorReqBody,
           signal: AbortSignal.timeout(30_000),
         })
         if (!settleResp.ok) {
@@ -354,45 +436,55 @@ export class PaymentEngine {
           }
         }
         settledTxHash =
-          settleJson?.transaction || settleJson?.txHash || verifyJson?.txHash || sigHash
+          settleJson?.transaction || settleJson?.txHash || verification.customVerification?.txHash || sigHash
         paymentResponseHeader = Buffer.from(JSON.stringify(settleJson), 'utf8').toString('base64')
       }
 
-      const txKey = `x402:${settledTxHash}`
-      // Also record sigHash to block replays even if facilitator returns txHash
-      this.ledger.processedTxIds.add(`x402:${sigHash}`)
-
-      const creditNano = usdcAtomicToNano(requirement.amount)
-      const isKeylessOmnibus = !targetAgentId
-      const agentId = targetAgentId || this.x402OmnibusAgentId
-      const rail = String(requirement.network || '').startsWith('solana:')
-        ? 'x402_solana_usdc'
-        : 'x402_base_usdc'
-
+      const txKey = `x402:${sigHash}`
       const dep = this.ledger.deposit({
-        agentId,
-        amountNano: creditNano,
-        rail,
+        agentId: verification.agentId,
+        amountNano: verification.creditedNano,
+        rail: verification.rail,
         txId: txKey,
       })
-
       if (dep.duplicate) {
         return { ok: false, error: 'Replay detected: x402 payment already consumed' }
       }
 
+      verification.settled = true
+      verification.txId = txKey
+      verification.chainTxHash = settledTxHash
+      verification.paymentResponseHeader = paymentResponseHeader
+
       return {
         ok: true,
-        agentId,
-        isKeylessOmnibus,
-        creditedNano: creditNano,
-        creditedUsd: nanoToUsd(creditNano),
+        agentId: verification.agentId,
+        isKeylessOmnibus: verification.isKeylessOmnibus,
+        creditedNano: verification.creditedNano,
+        creditedUsd: verification.creditedUsd,
         txId: txKey,
-        payerKey: payerAddress ? `w:${String(payerAddress).toLowerCase()}` : null,
+        chainTxHash: settledTxHash,
+        payerKey: verification.payerKey,
         paymentResponseHeader,
       }
+    } catch (err) {
+      return { ok: false, error: `x402 settlement failed: ${err.message}` }
     } finally {
       this.inFlightPayments.delete(sigHash)
     }
+  }
+
+  /**
+   * Backwards-compatible combined helper for endpoints where the payment itself is
+   * the purchased service (wallet top-ups and stream-pass minting). Execution-resource
+   * endpoints should use verifyX402() + settleX402Payment() around execution instead.
+   */
+  async verifyAndCreditX402(args) {
+    const verification = await this.verifyX402(args)
+    if (!verification.ok) return verification
+    const settled = await this.settleX402Payment(verification)
+    if (!settled.ok) return settled
+    return settled
   }
 
   async getBtcUsdRate() {

@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __all__ = ["Switch406", "Switch406Error", "fastapi_paywall"]
 
 _BOT_UA_RE = re.compile(
@@ -119,6 +119,51 @@ class Switch406:
     def arb_scan(self, query: str = "", limit: int = 10, fast: bool = False) -> Dict[str, Any]:
         fn = self.fast if fast else self.act
         return fn("predict.arb_scan", {"q": query, "limit": limit})
+
+    def token_verdict(self, address: str, chain: str = "base", fast: bool = False) -> Dict[str, Any]:
+        fn = self.fast if fast else self.act
+        return fn("token.verdict", {"address": address, "chain": chain})
+
+    def token_route(
+        self,
+        address: str,
+        sell_amount: str,
+        taker: str,
+        chain: str = "base",
+        sell_token: str = "ETH",
+        slippage_bps: int = 100,
+    ) -> Dict[str, Any]:
+        return self.act(
+            "token.route",
+            {
+                "address": address,
+                "chain": chain,
+                "sellToken": sell_token,
+                "sellAmount": str(sell_amount),
+                "taker": taker,
+                "slippageBps": int(slippage_bps),
+            },
+        )
+
+    def batch(self, items: List[Dict[str, Any]], only_full_charge_where: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"items": items}
+        if only_full_charge_where is not None:
+            payload["onlyFullChargeWhere"] = only_full_charge_where
+        return self._request("POST", "/v1/batch", payload)
+
+    def create_x402_session(
+        self,
+        amount_usd: float = 0.25,
+        ttl_hours: int = 24,
+        payment_signature: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        headers = {"PAYMENT-SIGNATURE": payment_signature} if payment_signature else None
+        return self._request(
+            "POST",
+            f"/v1/sessions/x402?amountUsd={urllib.parse.quote(str(amount_usd))}",
+            {"ttlHours": int(ttl_hours)},
+            headers=headers,
+        )
 
     def read_url(self, target_url: str, json_mode: bool = False) -> Any:
         return self._request("GET", f"/r/{target_url}", raw_text=not json_mode)

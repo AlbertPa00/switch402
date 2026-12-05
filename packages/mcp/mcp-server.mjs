@@ -446,6 +446,99 @@ const TOOLS = [
       required: ['intent'],
     },
   },
+  {
+    name: 'token_verdict',
+    description:
+      'Pre-trade token verdict ($0.010/call): A-F grade, safety/momentum scores, liquidity, taxes and honeypot flags across Base, Solana, Ethereum, Arbitrum and BSC.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'Token contract (0x... EVM or Base58 Solana mint)' },
+        chain: { type: 'string', description: 'base, solana, ethereum, arbitrum, or bsc' },
+      },
+      required: ['address'],
+    },
+  },
+  {
+    name: 'token_route',
+    description:
+      'Verdict-gated swap route ($0.005/call): refuses unsafe tokens, then returns ready-to-sign aggregator calldata when the server has swap routing configured.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'Token contract to buy' },
+        chain: { type: 'string', description: 'base, ethereum, arbitrum, or bsc' },
+        sellToken: { type: 'string', description: 'ETH, USDC, or token address' },
+        sellAmount: { type: 'string', description: 'Sell amount in base units' },
+        taker: { type: 'string', description: '0x wallet that will sign' },
+        slippageBps: { type: 'number' },
+      },
+      required: ['address', 'sellAmount', 'taker'],
+    },
+  },
+  {
+    name: 'web_read',
+    description: 'Fetch one public URL as clean Markdown/text through Switch406 web.fetch_markdown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Public http(s) URL' },
+        maxChars: { type: 'number', description: 'Maximum characters returned' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'proxy_x402',
+    description:
+      'Pay and read an external x402 API through Switch406 universal outbound clearinghouse using your agent balance/sub-key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Target x402 API URL' },
+        method: { type: 'string', description: 'HTTP method (default POST)' },
+        headers: { type: 'object', description: 'Optional outbound headers' },
+        body: {},
+        maxPriceUsd: { type: 'number', description: 'Maximum total price ceiling (default 0.05)' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'kv_state',
+    description: 'Read or write wallet-scoped encrypted KV/CAS state (platform:kv.read/write).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', description: 'get or put' },
+        namespace: { type: 'string' },
+        key: { type: 'string' },
+        value: {},
+        ttlSeconds: { type: 'number' },
+        ifMatchVersion: { type: 'number' },
+      },
+      required: ['op', 'namespace', 'key'],
+    },
+  },
+  {
+    name: 'manage_trigger',
+    description: 'List, create, run, or delete autonomous webhook triggers for URL/token/prediction-market changes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', description: 'list, create, run, or delete' },
+        triggerId: { type: 'string' },
+        kind: { type: 'string', description: 'url_change, token_verdict, or predict_arb' },
+        webhookUrl: { type: 'string' },
+        targetUrl: { type: 'string' },
+        query: { type: 'string' },
+        address: { type: 'string' },
+        chain: { type: 'string' },
+        intervalSeconds: { type: 'number' },
+      },
+      required: ['op'],
+    },
+  },
 ]
 
 const RESOURCES = [
@@ -710,6 +803,135 @@ async function executeTool(name, toolArgs = {}) {
       proofReceiptId: notaryRes.ok ? notaryRes.receiptId : sigRes.receiptId,
       proofReceiptUrl: notaryRes.ok ? notaryRes.receiptUrl : sigRes.receiptUrl,
     }
+  }
+
+  if (name === 'token_verdict') {
+    return executeTool('act', {
+      skill: 'token.verdict',
+      input: {
+        address: toolArgs.address,
+        ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+      },
+    })
+  }
+
+  if (name === 'token_route') {
+    return executeTool('act', {
+      skill: 'token.route',
+      input: {
+        address: toolArgs.address,
+        ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+        ...(toolArgs.sellToken ? { sellToken: toolArgs.sellToken } : {}),
+        sellAmount: String(toolArgs.sellAmount || ''),
+        taker: toolArgs.taker,
+        ...(toolArgs.slippageBps != null ? { slippageBps: toolArgs.slippageBps } : {}),
+      },
+    })
+  }
+
+  if (name === 'web_read') {
+    return executeTool('act', {
+      skill: 'web.fetch_markdown',
+      input: {
+        url: toolArgs.url,
+        ...(toolArgs.maxChars != null ? { maxChars: toolArgs.maxChars } : {}),
+      },
+    })
+  }
+
+  if (name === 'proxy_x402') {
+    const key = await ensureApiKey()
+    const resp = await fetch(`${SERVER_URL}/v1/proxy`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        url: toolArgs.url,
+        method: toolArgs.method || 'POST',
+        headers: toolArgs.headers || {},
+        ...(toolArgs.body !== undefined ? { body: toolArgs.body } : {}),
+        maxPriceUsd: toolArgs.maxPriceUsd ?? 0.05,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    })
+    return resp.json()
+  }
+
+  if (name === 'kv_state') {
+    const key = await ensureApiKey()
+    const ns = encodeURIComponent(String(toolArgs.namespace || ''))
+    const kvKey = encodeURIComponent(String(toolArgs.key || ''))
+    const op = String(toolArgs.op || 'get').toLowerCase()
+    if (op === 'get') {
+      const resp = await fetch(`${SERVER_URL}/v1/kv/${ns}/${kvKey}`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(12_000),
+      })
+      return resp.json()
+    }
+    if (op === 'put') {
+      const qs = toolArgs.ifMatchVersion != null ? `?ifMatchVersion=${encodeURIComponent(String(toolArgs.ifMatchVersion))}` : ''
+      const resp = await fetch(`${SERVER_URL}/v1/kv/${ns}/${kvKey}${qs}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          value: toolArgs.value,
+          ...(toolArgs.ttlSeconds != null ? { ttlSeconds: toolArgs.ttlSeconds } : {}),
+        }),
+        signal: AbortSignal.timeout(12_000),
+      })
+      return resp.json()
+    }
+    return { ok: false, error: `Unsupported kv_state op "${toolArgs.op}" (use get or put)` }
+  }
+
+  if (name === 'manage_trigger') {
+    const key = await ensureApiKey()
+    const op = String(toolArgs.op || 'list').toLowerCase()
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    }
+    if (op === 'list') {
+      const resp = await fetch(`${SERVER_URL}/v1/triggers`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(12_000),
+      })
+      return resp.json()
+    }
+    if (op === 'create') {
+      const resp = await fetch(`${SERVER_URL}/v1/triggers`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          kind: toolArgs.kind,
+          webhookUrl: toolArgs.webhookUrl,
+          ...(toolArgs.targetUrl ? { targetUrl: toolArgs.targetUrl } : {}),
+          ...(toolArgs.query ? { query: toolArgs.query } : {}),
+          ...(toolArgs.address ? { address: toolArgs.address } : {}),
+          ...(toolArgs.chain ? { chain: toolArgs.chain } : {}),
+          ...(toolArgs.intervalSeconds != null ? { intervalSeconds: toolArgs.intervalSeconds } : {}),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      })
+      return resp.json()
+    }
+    if (op === 'run' || op === 'delete') {
+      const triggerId = encodeURIComponent(String(toolArgs.triggerId || ''))
+      const resp = await fetch(`${SERVER_URL}/v1/triggers/${triggerId}${op === 'run' ? '/run' : ''}`, {
+        method: op === 'run' ? 'POST' : 'DELETE',
+        headers: authHeaders,
+        body: op === 'run' ? '{}' : undefined,
+        signal: AbortSignal.timeout(20_000),
+      })
+      return resp.json()
+    }
+    return { ok: false, error: `Unsupported manage_trigger op "${toolArgs.op}" (use list, create, run, delete)` }
   }
 
   if (name === 'act') {

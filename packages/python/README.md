@@ -16,6 +16,8 @@ from switch406 import Switch406
 client = Switch406(api_key="ag_sub_...")
 arb = client.arb_scan(query="fed", fast=True)
 token = client.alpha_scan("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", chain="base")
+verdict = client.token_verdict("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", chain="base")
+batch = client.batch([{"skill": "token.verdict", "input": {"address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "chain": "base"}}])
 ext = client.proxy_x402("https://api.example.com/paid", max_price_usd=0.05)
 ```
 

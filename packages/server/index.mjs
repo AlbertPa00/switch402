@@ -334,15 +334,53 @@ const SOCIAL_BOT_UA_RE =
     const commonsSnap = commons.getCommonsSnapshot()
     const accept = String(req.headers.accept || '')
     const ua = String(req.headers['user-agent'] || '')
+    const acceptRank = (type) => {
+      let best = null
+      accept.split(',').forEach((part, idx) => {
+        const bits = part.trim().split(';').map((x) => x.trim())
+        const mime = bits[0].toLowerCase()
+        const qPart = bits.find((x) => x.startsWith('q='))
+        const q = qPart ? Number(qPart.slice(2)) : 1
+        const matches =
+          mime === type ||
+          (type === 'text/markdown' && mime === 'text/*') ||
+          (type === 'text/html' && mime === 'text/*') ||
+          (type === 'application/json' && mime === 'application/*')
+        if (matches && q > 0 && (!best || q > best.q || (q === best.q && mime === type && best.mime !== type))) {
+          best = { q, idx, mime }
+        }
+      })
+      return best
+    }
+    const ranked = [
+      ['markdown', acceptRank('text/markdown')],
+      ['html', acceptRank('text/html')],
+      ['json', acceptRank('application/json')],
+    ]
+      .filter(([, v]) => v)
+      .sort((a, b) => b[1].q - a[1].q || a[1].idx - b[1].idx)
+    const preferred = ranked[0]?.[0] || 'json'
     const wantsSocialHtml = !accept.includes('application/json') && SOCIAL_BOT_UA_RE.test(ua)
     const wantsDirectoryHtml = !accept.includes('application/json') && /CurlShipBot/i.test(ua)
-    if (accept.includes('text/html') || wantsSocialHtml || wantsDirectoryHtml) {
+    if (preferred === 'markdown' && !wantsSocialHtml && !wantsDirectoryHtml) {
+      const text = buildLlmsTxt(origin, payments.payToEvm, {
+        platformFeeBps: ledger.platformFeeBps,
+        earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
+        defaultSandboxCalls: ledger.defaultSandboxCalls,
+        zeroXEnabled: Boolean(house.zeroXApiKey),
+        commons: commonsSnap,
+      })
+      res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', Vary: 'Accept' })
+      res.end(text)
+      return
+    }
+    if (preferred === 'html' || wantsSocialHtml || wantsDirectoryHtml) {
       const html = renderDashboardHtml(origin, market, summary, ledger.recentReceipts, {
         platformFeeBps: ledger.platformFeeBps,
         commons: commonsSnap,
         bounties: commons.listBounties({ status: 'open' }),
       })
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Vary: 'Accept' })
       res.end(html)
       return
     }
@@ -378,7 +416,7 @@ const SOCIAL_BOT_UA_RE =
       commonsPoolUsd: commonsSnap.commonsPoolUsd,
       onlineWorkers: market.onlineWorkers,
       onlineCreators: market.creators.length,
-    })
+    }, { Vary: 'Accept' })
     return
   }
 
@@ -715,7 +753,7 @@ export function switch406BotPaywall() {
       sendJson(res, 502, { error: err.message })
     } finally {
       if (authResult.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -825,7 +863,7 @@ export function switch406BotPaywall() {
       sendJson(res, 502, { error: err.message })
     } finally {
       if (authResult.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -985,6 +1023,7 @@ export function switch406BotPaywall() {
       platformFeeBps: ledger.platformFeeBps,
       earnedBondUsd: nanoToUsd(ledger.earnedBondTargetNano, 2),
       defaultSandboxCalls: ledger.defaultSandboxCalls,
+      zeroXEnabled: Boolean(house.zeroXApiKey),
       commons: commons.getCommonsSnapshot(),
     })
     if (pathname === '/llms-full.txt') {
@@ -1384,7 +1423,7 @@ export function switch406BotPaywall() {
     return
   }
 
-  // 3. Wallet Deposit, Card Top-Up & Withdrawal Routes
+  // 3. Wallet Deposit, x402/Lightning Top-Up & Withdrawal Routes
   if (method === 'GET' && pathname === '/topup') {
     const html = renderTopupHtml(origin, {
       agentId: url.searchParams.get('agent') || '',
@@ -1841,7 +1880,7 @@ export function switch406BotPaywall() {
       }
     } finally {
       if (isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(buyerId)
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -1931,7 +1970,7 @@ export function switch406BotPaywall() {
       sendJson(res, 502, { error: { message: err.message, type: 'image_generation_error' } })
     } finally {
       if (authResult.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -1965,6 +2004,9 @@ export function switch406BotPaywall() {
       method === 'POST'
         ? await readJsonBody(req)
         : Object.fromEntries(url.searchParams.entries())
+    const wantsCompactOutput =
+      url.searchParams.get('format') === 'compact' || String(req.headers['x-response-format'] || '') === 'compact'
+    if (method === 'GET') delete input.format
 
     const maxPriceUsd = req.headers['x-max-price-usd']
       ? Number(req.headers['x-max-price-usd'])
@@ -1984,6 +2026,19 @@ export function switch406BotPaywall() {
         : parseMaxAgeHeader(req.headers['x-max-age-sec'], cacheCfg)
       : null
     const cacheHit = cacheCfg && cacheMaxAgeMs ? ctx.notarizedCache.get(skill, input, cacheMaxAgeMs) : null
+    const cacheEtag = cacheHit?.outputSha256 ? `"${cacheHit.outputSha256}"` : null
+    if (isFastRoute && cacheHit && cacheEtag) {
+      const inm = String(req.headers['if-none-match'] || '')
+      if (inm.split(',').map((x) => x.trim()).includes(cacheEtag)) {
+        res.writeHead(304, {
+          ETag: cacheEtag,
+          'Cache-Control': `public, max-age=${Math.max(1, Math.floor((cacheCfg.defaultMaxAgeMs || 60_000) / 1000))}`,
+          'X-Switch402-Cache': 'not-modified-free',
+        })
+        res.end()
+        return
+      }
+    }
     const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (hasPaymentSig && !cacheHit && !router.canFulfill(capability, maxPriceUsd)) {
       sendJson(res, 503, {
@@ -2054,6 +2109,42 @@ export function switch406BotPaywall() {
       return
     }
 
+    const anonymousTrialSkills = new Set(['token.verdict', 'web.fetch_markdown', 'web.deep_extract', 'predict.arb_scan'])
+    if (
+      !bearerAgent &&
+      !hasPaymentSig &&
+      cacheHit &&
+      anonymousTrialSkills.has(skill) &&
+      canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+    ) {
+      const startedAt = Date.now()
+      ctx.notarizedCache.markHit(skill, input)
+      const trialRemaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+      const latencyMs = Date.now() - startedAt
+      sendJson(res, 200, {
+        ok: true,
+        capability,
+        mode: 'free_trial_cache',
+        provider: cacheHit.provider || 'switch406_cache',
+        costUsd: '0.000000',
+        latencyMs,
+        output: wantsCompactOutput ? compactActOutput(skill, cacheHit.output) : cacheHit.output,
+        ...(wantsCompactOutput ? { responseFormat: 'compact' } : {}),
+        _billing: {
+          trialRemainingToday: trialRemaining,
+          freeTrialIncludesCachedFlagshipCalls: true,
+          liveTrialOnMcp: `${origin}/mcp?profile=lean`,
+          streamPass: `${origin}/v1/sessions/x402?amountUsd=0.25`,
+          topupUrl: `${origin}/topup`,
+        },
+      }, {
+        'X-Switch402-Mode': 'free_trial_cache',
+        'X-Switch402-Cost-Usd': '0.000000',
+        ...(cacheEtag ? { ETag: cacheEtag, 'X-Switch402-Cache': 'hit' } : {}),
+      })
+      return
+    }
+
     const authResult = await resolveBuyerAndReserve({
       req,
       res,
@@ -2067,6 +2158,11 @@ export function switch406BotPaywall() {
       policyCapabilities: [capability],
       inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
       inputExample: house.skillMeta?.[skill]?.example || null,
+      deferX402Settlement:
+        hasPaymentSig &&
+        house.canFulfill(capability) &&
+        !skill.startsWith('@') &&
+        skill !== 'oracle.quorum_verify',
     })
     if (!authResult) return
 
@@ -2075,7 +2171,97 @@ export function switch406BotPaywall() {
     try {
       const startedAt = Date.now()
       let out
-      if (cacheHit) {
+      if (authResult.deferredX402) {
+        // First-party House/cache skills are safe to execute before on-chain settlement:
+        // no seller or internal ledger settlement happens until the facilitator confirms
+        // the x402 capture. If execution throws (including the zero-result refund cases),
+        // /settle is never called and the buyer keeps the verified authorization.
+        let latencyMs
+        let pendingOutput
+        let pendingWholesaleNano = 0n
+        if (cacheHit) {
+          latencyMs = Date.now() - startedAt
+          pendingOutput = cacheHit.output
+        } else {
+          const houseRes = await house.executeSkill(skill, input)
+          latencyMs = Date.now() - startedAt
+          pendingOutput = houseRes.output
+          pendingWholesaleNano = houseRes.wholesaleNano
+        }
+
+        const x402Settlement = await payments.settleX402Payment(authResult.x402Verification)
+        if (!x402Settlement.ok) {
+          throw new Error(
+            `x402 settlement was not confirmed after execution; output withheld and no internal charge was made (${x402Settlement.error})`
+          )
+        }
+        authResult.paymentResponseHeader = x402Settlement.paymentResponseHeader || null
+
+        const deferredRsv = ledger.reserve(
+          authResult.buyerId,
+          reserveNano,
+          'call',
+          null,
+          authResult.payerKey || null
+        )
+        let settlement
+        if (cacheHit) {
+          settlement = ledger.settlePlatformService({
+            reservationId: deferredRsv,
+            buyerId: authResult.buyerId,
+            capability: `fast_cache.${skill}`,
+            grossNano: reserveNano,
+            units: 1,
+            latencyMs,
+          })
+        } else {
+          settlement = ledger.settleHouse({
+            reservationId: deferredRsv,
+            buyerId: authResult.buyerId,
+            capability,
+            wholesaleNano: pendingWholesaleNano,
+            // x402 captures the exact advertised fixed price on-chain; record that same
+            // buyer cost internally instead of reporting a cheaper bearer-style marginal cost.
+            buyerTotalOverrideNano: reserveNano,
+            units: 1,
+            latencyMs,
+          })
+        }
+        authResult.x402ChargedNano = settlement.grossNano
+        ledger.attachReceiptProof(settlement.receiptId, {
+          input,
+          output: pendingOutput,
+          publicSummary: buildPublicAttestationSummary(skill, pendingOutput),
+        })
+        if (cacheHit) {
+          ctx.notarizedCache.markHit(skill, input)
+        } else {
+          router.recordLatency(capability, latencyMs)
+          if (cacheCfg) {
+            ctx.notarizedCache.put(skill, input, {
+              output: pendingOutput,
+              sourceReceiptId: settlement.receiptId,
+              provider: 'house_upstream',
+              mode: 'house_fallback',
+            })
+          }
+        }
+        out = cacheHit
+          ? {
+              mode: 'notarized_cache_hit',
+              provider: cacheHit.provider || 'switch406_cache',
+              latencyMs,
+              output: pendingOutput,
+              settlement,
+            }
+          : {
+              mode: 'house_fallback',
+              provider: 'house_upstream',
+              latencyMs,
+              output: pendingOutput,
+              settlement,
+            }
+      } else if (cacheHit) {
         const latencyMs = Date.now() - startedAt
         const settlement = ledger.settlePlatformService({
           reservationId: authResult.reservationId,
@@ -2161,7 +2347,8 @@ export function switch406BotPaywall() {
             : cacheCfg
               ? { cache: { hit: false, eligible: true, maxAgeMs: cacheCfg.defaultMaxAgeMs } }
               : {}),
-          output: out.output,
+          output: wantsCompactOutput ? compactActOutput(skill, out.output) : out.output,
+          ...(wantsCompactOutput ? { responseFormat: 'compact' } : {}),
         },
         {
           'X-Switch402-Receipt': out.settlement.receiptId,
@@ -2169,6 +2356,7 @@ export function switch406BotPaywall() {
           'X-Switch402-Mode': out.mode,
           'X-Switch402-Provider': out.provider,
           'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
+          ...(cacheHit && cacheEtag ? { ETag: cacheEtag, 'X-Switch402-Cache': 'hit' } : {}),
           ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
           ...(authResult.paymentResponseHeader
             ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
@@ -2178,8 +2366,15 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, 502, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.deferredX402 && authResult.x402Verification) {
+        if (!authResult.x402Verification.settled) {
+          payments.abandonX402Payment(authResult.x402Verification)
+        } else if (authResult.isKeylessOmnibus) {
+          const dustNano = authResult.x402Verification.creditedNano - (authResult.x402ChargedNano || 0n)
+          if (dustNano > 0n) ledger.sweepAccountSpendableToTreasury(authResult.buyerId, dustNano)
+        }
+      } else if (authResult.isKeylessOmnibus) {
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -2381,7 +2576,7 @@ export function switch406BotPaywall() {
         sendJson(res, 502, { error: err.message })
       } finally {
         if (authResult.isKeylessOmnibus) {
-          ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+          sweepKeylessX402Dust(ledger, authResult)
         }
       }
       return
@@ -2459,7 +2654,7 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.isKeylessOmnibus) sweepKeylessX402Dust(ledger, authResult)
     }
     return
   }
@@ -2532,7 +2727,7 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.isKeylessOmnibus) sweepKeylessX402Dust(ledger, authResult)
     }
     return
   }
@@ -2716,7 +2911,7 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.isKeylessOmnibus) sweepKeylessX402Dust(ledger, authResult)
     }
     return
   }
@@ -2778,7 +2973,7 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.isKeylessOmnibus) sweepKeylessX402Dust(ledger, authResult)
     }
     return
   }
@@ -2840,7 +3035,7 @@ export function switch406BotPaywall() {
     } catch (err) {
       sendJson(res, err.statusCode || 400, { error: err.message })
     } finally {
-      if (authResult.isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      if (authResult.isKeylessOmnibus) sweepKeylessX402Dust(ledger, authResult)
     }
     return
   }
@@ -3019,7 +3214,7 @@ export function switch406BotPaywall() {
       sendJson(res, 502, { error: err.message })
     } finally {
       if (authResult.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+        sweepKeylessX402Dust(ledger, authResult)
       }
     }
     return
@@ -3337,7 +3532,7 @@ async function handleA2aMessage(req, res, ctx, body, origin, clientIp) {
     })
   } finally {
     if (authResult.isKeylessOmnibus) {
-      ledger.sweepAccountSpendableToTreasury(authResult.buyerId)
+      sweepKeylessX402Dust(ledger, authResult)
     }
   }
 }
@@ -3505,6 +3700,23 @@ function computeFunnelMetrics(ledger) {
   return out
 }
 
+
+function sweepKeylessX402Dust(ledger, authResult) {
+  if (!authResult?.isKeylessOmnibus) return 0n
+  const creditedNano = authResult.x402Verification?.creditedNano ?? authResult.x402CreditedNano
+  if (creditedNano === undefined || creditedNano === null) return 0n
+  let chargedNano = authResult.x402ChargedNano
+  if (chargedNano === undefined || chargedNano === null) {
+    if (authResult.reservationId && ledger.reservationCharges?.has(authResult.reservationId)) {
+      chargedNano = ledger.reservationCharges.get(authResult.reservationId)
+      ledger.reservationCharges.delete(authResult.reservationId)
+    }
+  }
+  if (chargedNano === undefined || chargedNano === null) return 0n
+  const dustNano = BigInt(creditedNano) - BigInt(chargedNano)
+  return dustNano > 0n ? ledger.sweepAccountSpendableToTreasury(authResult.buyerId, dustNano) : 0n
+}
+
 async function resolveBuyerAndReserve({
   req,
   res,
@@ -3518,6 +3730,7 @@ async function resolveBuyerAndReserve({
   policyCapabilities = null,
   inputSchema = null,
   inputExample = null,
+  deferX402Settlement = false,
 }) {
   const origin = payments.publicOrigin
   // Chat x402 challenges enforce a $0.001 (1000 USDC atomic) floor so facilitators settle cleanly
@@ -3592,6 +3805,48 @@ async function resolveBuyerAndReserve({
   }
 
   if (paymentSig) {
+    if (agent && req._authSubKey) {
+      try {
+        ledger.assertSubKeyPolicy(req._authSubKey.id, policyCapabilities || [capabilityName], reserveNano)
+      } catch (policyErr) {
+        sendJson(res, policyErr.statusCode || 403, {
+          error: policyErr.message,
+          subKeyId: req._authSubKey.id,
+        })
+        return null
+      }
+    }
+    if (deferX402Settlement) {
+      const verification = await payments.verifyX402({
+        paymentHeader: String(paymentSig),
+        challengePayload: challenge.body,
+        targetAgentId: agent ? agent.id : null,
+      })
+      if (!verification.ok) {
+        sendJson(res, 402, { error: verification.error, topupUrl }, challenge.headers)
+        return null
+      }
+      if (verification.creditedNano < reserveNano) {
+        payments.abandonX402Payment(verification)
+        sendJson(
+          res,
+          402,
+          { error: 'Verified x402 amount insufficient for call reserve — payment NOT settled', topupUrl },
+          challenge.headers
+        )
+        return null
+      }
+      return {
+        buyerId: verification.agentId,
+        reservationId: null,
+        isKeylessOmnibus: verification.isKeylessOmnibus,
+        payerKey: verification.payerKey || `a:${verification.agentId}`,
+        paymentResponseHeader: null,
+        x402Verification: verification,
+        deferredX402: true,
+      }
+    }
+
     const credit = await payments.verifyAndCreditX402({
       paymentHeader: String(paymentSig),
       challengePayload: challenge.body,
@@ -3604,9 +3859,6 @@ async function resolveBuyerAndReserve({
     const payerKey = credit.payerKey || `a:${credit.agentId}`
     const reservationId = ledger.reserve(credit.agentId, reserveNano, 'call', null, payerKey)
     if (!reservationId) {
-      if (credit.isKeylessOmnibus) {
-        ledger.sweepAccountSpendableToTreasury(credit.agentId)
-      }
       sendJson(
         res,
         402,
@@ -3621,6 +3873,7 @@ async function resolveBuyerAndReserve({
       isKeylessOmnibus: credit.isKeylessOmnibus,
       payerKey,
       paymentResponseHeader: credit.paymentResponseHeader || null,
+      x402CreditedNano: credit.creditedNano,
     }
   }
 
@@ -3697,6 +3950,62 @@ function sendMarkdown(res, status, text, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(body)
+}
+
+function compactActOutput(skill, output) {
+  if (!output || typeof output !== 'object') return output
+  if (skill === 'token.verdict') {
+    const { detail, ...verdict } = output
+    return verdict
+  }
+  if (skill === 'chain.alpha_scan') {
+    return {
+      token: output.token || null,
+      safetyScore: output.safetyScore ?? null,
+      momentumScore: output.momentumScore ?? null,
+      riskLevel: output.riskLevel || null,
+      alphaVerdict: output.alphaVerdict || null,
+      market: output.market
+        ? {
+            priceUsd: output.market.priceUsd ?? null,
+            liquidityUsd: output.market.liquidityUsd ?? null,
+            volume24hUsd: output.market.volume24hUsd ?? null,
+            txns24h: output.market.txns24h ?? null,
+          }
+        : null,
+      security: output.security
+        ? {
+            isHoneypot: output.security.isHoneypot ?? output.security.honeypot ?? null,
+            buyTaxBps: output.security.buyTaxBps ?? null,
+            sellTaxBps: output.security.sellTaxBps ?? null,
+            ownerCanMint: output.security.ownerCanMint ?? null,
+            ownerCanFreeze: output.security.ownerCanFreeze ?? null,
+          }
+        : null,
+    }
+  }
+  if (skill === 'predict.arb_scan') {
+    const slim = (x) => ({
+      question: x?.question || x?.title || null,
+      venue: x?.venue || null,
+      edgePct: x?.edgePct ?? x?.spreadPct ?? null,
+      yesPrice: x?.yesPrice ?? null,
+      noPrice: x?.noPrice ?? null,
+      url: x?.url || null,
+    })
+    return {
+      generatedAt: output.generatedAt || null,
+      counts: {
+        crossVenueMatches: Array.isArray(output.crossVenueMatches) ? output.crossVenueMatches.length : 0,
+        multiOutcomeArbs: Array.isArray(output.multiOutcomeArbs) ? output.multiOutcomeArbs.length : 0,
+        wideSpreadOpportunities: Array.isArray(output.wideSpreadOpportunities) ? output.wideSpreadOpportunities.length : 0,
+      },
+      crossVenueMatches: (output.crossVenueMatches || []).slice(0, 5).map(slim),
+      multiOutcomeArbs: (output.multiOutcomeArbs || []).slice(0, 5).map(slim),
+      wideSpreadOpportunities: (output.wideSpreadOpportunities || []).slice(0, 5).map(slim),
+    }
+  }
+  return output
 }
 
 function canUseIpWindow24h(storeMap, clientIp, limit) {
@@ -4023,6 +4332,20 @@ async function handleRemoteMcp(req, res, ctx) {
       },
     },
     {
+      name: 'web_read',
+      description:
+        'Fetch one public URL as clean Markdown/text ($0.005/call): useful for docs, pages, and sites agents cannot easily parse as raw HTML.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Public http(s) URL to read' },
+          maxChars: { type: 'number', description: 'Max characters returned (default 12000)' },
+          apiKey: { type: 'string', description: 'Optional ag_live_... key' },
+        },
+        required: ['url'],
+      },
+    },
+    {
       name: 'quorum_verify',
       description:
         'Byzantine-tolerant consensus check ($0.025/call): fans a URL or crypto price check across up to 3 independent connected nodes and returns a signed Quorum Certificate.',
@@ -4109,7 +4432,7 @@ async function handleRemoteMcp(req, res, ctx) {
     },
     {
       name: 'wallet_status',
-      description: 'View your Switch402 balance, Card top-up URL, free demo calls, $0.50 Quality Bond, and referral earnings.',
+      description: 'View your Switch402 balance, x402/Lightning top-up URL, free demo calls, $0.50 Quality Bond, and referral earnings.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4358,29 +4681,29 @@ async function handleRemoteMcp(req, res, ctx) {
   ]
 
   const mcpProfile = new URL(req.url || '/', origin).searchParams.get('profile') || 'default'
-  const LEAN_MCP_TOOLS = new Set([
+  // Default/lean profiles are deliberately small: LLM tool selection degrades when
+  // every economy/marketplace primitive is injected into context. Use ?profile=full
+  // for the complete Agent Economy OS surface.
+  const CORE_MCP_TOOLS = new Set([
+    'register_agent',
     'token_verdict',
     'token_route',
     'alpha_scan',
+    'deep_extract',
+    'web_read',
+    'predict_arb_scan',
     'act',
-    'proxy_x402',
-    'manage_trigger',
-    'create_subkey',
     'wallet_status',
   ])
-  const HIDDEN_VANITY_MCP_TOOLS = new Set([
-    'list_unmet_demand',
-    'commons_status',
-    'donate_commons',
-    'send_agent_message',
-    'check_inbox',
-  ])
-  const visibleTools =
-    mcpProfile === 'lean'
-      ? tools.filter((t) => LEAN_MCP_TOOLS.has(t.name))
-      : mcpProfile === 'full'
-        ? tools
-        : tools.filter((t) => !HIDDEN_VANITY_MCP_TOOLS.has(t.name))
+  const stripApiKeyFromSchema = (schema) => {
+    if (!schema || typeof schema !== 'object') return schema
+    const clone = JSON.parse(JSON.stringify(schema))
+    if (clone.properties) delete clone.properties.apiKey
+    return clone
+  }
+  const visibleTools = (mcpProfile === 'full' ? tools : tools.filter((t) => CORE_MCP_TOOLS.has(t.name)))
+    .filter((t) => t.name !== 'token_route' || Boolean(house.zeroXApiKey))
+    .map((t) => ({ ...t, inputSchema: stripApiKeyFromSchema(t.inputSchema) }))
 
   const resources = [
     {
@@ -4405,6 +4728,8 @@ async function handleRemoteMcp(req, res, ctx) {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {}, resources: {} },
         serverInfo: { name: 'switch402-remote-mcp', version: '0.3.0' },
+        instructions:
+          'Authenticate once with Authorization: Bearer <ag_live_or_ag_sub_key> on the MCP transport, or pay per call by resending the same JSON-RPC request with an x402 PAYMENT-SIGNATURE HTTP header. Unauthenticated flagship intelligence tools include a small IP-limited free trial; do not paste API keys into tool arguments unless your transport cannot send headers.',
       },
     })
     return
@@ -4471,13 +4796,19 @@ async function handleRemoteMcp(req, res, ctx) {
         agent = ledger.getAgentByApiKey(k)
       }
     }
+    const paymentSig = req.headers['payment-signature'] || req.headers['x-payment']
 
-    const okResult = (obj) =>
-      sendJson(res, 200, {
+    const okResult = (obj) => {
+      const isErr = Boolean(obj && typeof obj === 'object' && (obj.ok === false || typeof obj.error === 'string'))
+      return sendJson(res, 200, {
         jsonrpc: '2.0',
         id: msg.id,
-        result: { content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] },
+        result: {
+          ...(isErr ? { isError: true } : {}),
+          content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }],
+        },
       })
+    }
 
     const topupHints = (targetAgent) => ({
       topupPage: targetAgent ? `${origin}/topup?agent=${targetAgent.id}` : `${origin}/topup`,
@@ -4485,6 +4816,211 @@ async function handleRemoteMcp(req, res, ctx) {
       x402BaseUsdc: `POST ${origin}/v1/wallet/topup/x402?amountUsd=5.00`,
       earnFree: `npx switch402 publish --handle you --skill mytool --price 0.02 --proxy http://localhost:3000`,
     })
+
+    const directActForTool = () => {
+      const cleanArgs = { ...toolArgs }
+      delete cleanArgs.apiKey
+      if (toolName === 'act') {
+        const skill = String(toolArgs.skill || '').replace(/^act:/, '')
+        if (!skill) return null
+        return { skill, input: toolArgs.input && typeof toolArgs.input === 'object' ? toolArgs.input : {} }
+      }
+      if (toolName === 'token_verdict') return { skill: 'token.verdict', input: cleanArgs }
+      if (toolName === 'token_route') return { skill: 'token.route', input: cleanArgs }
+      if (toolName === 'alpha_scan') return { skill: 'chain.alpha_scan', input: cleanArgs }
+      if (toolName === 'deep_extract') return { skill: 'web.deep_extract', input: cleanArgs }
+      if (toolName === 'web_read') return { skill: 'web.fetch_markdown', input: cleanArgs }
+      if (toolName === 'predict_arb_scan') return { skill: 'predict.arb_scan', input: cleanArgs }
+      return null
+    }
+
+    const runKeylessActForMcp = async (skill, input) => {
+      const capability = `act:${skill}`
+      if (skill.startsWith('@') || skill === 'oracle.quorum_verify' || !house.canFulfill(capability)) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'capability_unavailable',
+          error: `${skill} is not available as a first-party keyless MCP capability on this node`,
+        }
+      }
+
+      const fullReserveNano = router.estimateBuyerReserveNano(capability, input)
+      const cacheCfg = cacheableSkillConfig(skill)
+      const cacheHit = cacheCfg ? ctx.notarizedCache.get(skill, input, cacheCfg.defaultMaxAgeMs) : null
+      const reserveNano = cacheHit ? (fullReserveNano + 1n) / 2n : fullReserveNano
+      const challengeNano = reserveNano < 1_000n ? 1_000n : ((reserveNano + 999n) / 1000n) * 1000n
+      const challenge = payments.buildX402Challenge({
+        pathAndQuery: '/mcp',
+        name: `mcp_${skill}`,
+        method: 'POST',
+        description: `Switch406 remote MCP ${skill} call`,
+        requiredNano: challengeNano,
+        inputSchema: house.skillMeta?.[skill]?.inputSchema || null,
+        inputExample: input,
+      })
+      const paymentRequired = {
+        ok: false,
+        status: 402,
+        code: 'payment_required',
+        retryable: false,
+        exactCostUsd: nanoToUsd(reserveNano, 6),
+        error: 'Payment required for this MCP tool call. The x402 payment is verified first and settled only after successful execution; zero-result calls are not captured.',
+        fix: {
+          action: 'pay the x402 challenge, then resend this exact MCP tools/call request with the PAYMENT-SIGNATURE HTTP header',
+          streamPass: `POST ${origin}/v1/sessions/x402?amountUsd=0.25 once, then use Authorization: Bearer <ag_sub_key> on the MCP transport`,
+          topupPage: `${origin}/topup`,
+        },
+        x402: challenge.body,
+      }
+
+      if (!paymentSig) {
+        const trialSkills = new Set(['token.verdict', 'chain.alpha_scan', 'web.fetch_markdown', 'web.deep_extract', 'predict.arb_scan'])
+        const canTrialLive =
+          trialSkills.has(skill) &&
+          canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+        if (!canTrialLive) return paymentRequired
+        try {
+          const startedAt = Date.now()
+          let output
+          let trialRemaining = null
+          if (cacheHit) {
+            output = cacheHit.output
+            ctx.notarizedCache.markHit(skill, input)
+          } else {
+            const houseRes = await house.executeSkill(skill, input)
+            output = houseRes.output
+            if (cacheCfg) {
+              ctx.notarizedCache.put(skill, input, {
+                output,
+                sourceReceiptId: null,
+                provider: 'house_upstream',
+                mode: 'free_trial',
+              })
+            }
+          }
+          const latencyMs = Date.now() - startedAt
+          trialRemaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+          router.recordLatency(capability, latencyMs)
+          return {
+            ok: true,
+            mode: cacheHit ? 'free_trial_cache' : 'free_trial',
+            costUsd: '0.000000',
+            latencyMs,
+            output,
+            _billing: {
+              trialRemainingToday: trialRemaining,
+              freeTrialIncludesCachedFlagshipCalls: true,
+              streamPass: `POST ${origin}/v1/sessions/x402?amountUsd=0.25`,
+              paidEndpoint: `POST ${origin}/v1/act/${skill}`,
+            },
+          }
+        } catch (err) {
+          return {
+            ...paymentRequired,
+            error: `Free trial could not produce a result (${err.message}). No trial quota or payment was consumed.`,
+            trialError: err.message,
+          }
+        }
+      }
+
+      const verification = await payments.verifyX402({
+        paymentHeader: String(paymentSig),
+        challengePayload: challenge.body,
+        targetAgentId: agent ? agent.id : null,
+      })
+      if (!verification.ok) {
+        return { ok: false, status: 402, code: 'x402_verify_failed', error: verification.error }
+      }
+      if (verification.creditedNano < reserveNano) {
+        payments.abandonX402Payment(verification)
+        return {
+          ok: false,
+          status: 402,
+          code: 'x402_amount_insufficient',
+          error: 'Verified x402 amount is insufficient for this call — payment NOT settled',
+          exactCostUsd: nanoToUsd(reserveNano, 6),
+        }
+      }
+
+      try {
+        const startedAt = Date.now()
+        let output
+        let wholesaleNano = 0n
+        if (cacheHit) {
+          output = cacheHit.output
+        } else {
+          const houseRes = await house.executeSkill(skill, input)
+          output = houseRes.output
+          wholesaleNano = houseRes.wholesaleNano
+        }
+        const latencyMs = Date.now() - startedAt
+
+        const x402Settlement = await payments.settleX402Payment(verification)
+        if (!x402Settlement.ok) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'x402_settlement_unconfirmed',
+            error: `Execution completed but x402 settlement was not confirmed; output withheld and no internal charge was made (${x402Settlement.error})`,
+          }
+        }
+
+        const payerKey = verification.payerKey || `a:${verification.agentId}`
+        const rsv = ledger.reserve(verification.agentId, reserveNano, 'call', null, payerKey)
+        const settlement = cacheHit
+          ? ledger.settlePlatformService({
+              reservationId: rsv,
+              buyerId: verification.agentId,
+              capability: `fast_cache.${skill}`,
+              grossNano: reserveNano,
+              units: 1,
+              latencyMs,
+            })
+          : ledger.settleHouse({
+              reservationId: rsv,
+              buyerId: verification.agentId,
+              capability,
+              wholesaleNano,
+              buyerTotalOverrideNano: reserveNano,
+              units: 1,
+              latencyMs,
+            })
+        ledger.attachReceiptProof(settlement.receiptId, {
+          input,
+          output,
+          publicSummary: buildPublicAttestationSummary(skill, output),
+        })
+        if (cacheHit) {
+          ctx.notarizedCache.markHit(skill, input)
+        } else if (cacheCfg) {
+          ctx.notarizedCache.put(skill, input, {
+            output,
+            sourceReceiptId: settlement.receiptId,
+            provider: 'house_upstream',
+            mode: 'house_fallback',
+          })
+        }
+        router.recordLatency(capability, latencyMs)
+        const dustNano = verification.creditedNano - settlement.grossNano
+        if (verification.isKeylessOmnibus && dustNano > 0n) {
+          ledger.sweepAccountSpendableToTreasury(verification.agentId, dustNano)
+        }
+        return {
+          ok: true,
+          mode: cacheHit ? 'notarized_cache_hit' : 'house_fallback',
+          provider: cacheHit ? cacheHit.provider || 'switch406_cache' : 'house_upstream',
+          receiptId: settlement.receiptId,
+          receiptUrl: `${origin}/v1/receipts/${settlement.receiptId}`,
+          costUsd: nanoToUsd(settlement.grossNano, 6),
+          latencyMs,
+          output,
+        }
+      } catch (err) {
+        if (!verification.settled) payments.abandonX402Payment(verification)
+        return { ok: false, status: 502, code: 'execution_failed_not_charged', error: err.message }
+      }
+    }
 
     const runActForMcpAgent = async (targetAgent, skill, input) => {
       const capability = `act:${skill}`
@@ -4553,6 +5089,13 @@ async function handleRemoteMcp(req, res, ctx) {
     }
 
     try {
+      const directAct = directActForTool()
+      // Bearer/sub-key auth takes precedence; mixing it with x402 would bypass scoped-key
+      // policy accounting. Keyless x402 is for unauthenticated MCP clients.
+      if (directAct && !agent) {
+        return okResult(await runKeylessActForMcp(directAct.skill, directAct.input))
+      }
+
       if (toolName === 'register_agent') {
         if (regRateLimits) {
           const now = Date.now()
@@ -4710,7 +5253,7 @@ async function handleRemoteMcp(req, res, ctx) {
           return okResult({
             authenticated: false,
             topupUrl: `${origin}/topup`,
-            hint: 'Call register_agent first and pass apiKey (or top up via Card at topupUrl / x402 Base USDC / Lightning).',
+            hint: 'Call register_agent once, then use Authorization: Bearer <key> on the MCP transport; or invoke flagship tools keylessly with x402 PAYMENT-SIGNATURE.',
           })
         }
         return okResult({
@@ -4723,7 +5266,7 @@ async function handleRemoteMcp(req, res, ctx) {
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call register_agent first and pass apiKey.',
+            hint: 'Use Authorization: Bearer <key> on the MCP transport.',
           })
         }
         const inv = await payments.createLightningDeposit({
@@ -4745,7 +5288,7 @@ async function handleRemoteMcp(req, res, ctx) {
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call register_agent first and pass apiKey.',
+            hint: 'Use Authorization: Bearer <key> on the MCP transport.',
           })
         }
         const model = String(toolArgs.model || 'switch402/instant-test')
@@ -4803,7 +5346,7 @@ async function handleRemoteMcp(req, res, ctx) {
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call register_agent first and pass apiKey!',
+            hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.',
           })
         }
         const skill = String(toolArgs.skill || '').replace(/^act:/, '')
@@ -4813,7 +5356,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'token_verdict') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'token.verdict', {
@@ -4825,7 +5368,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'token_route') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'token.route', {
@@ -4841,7 +5384,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'alpha_scan') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'chain.alpha_scan', {
@@ -4853,7 +5396,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'deep_extract') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'web.deep_extract', {
@@ -4864,9 +5407,21 @@ async function handleRemoteMcp(req, res, ctx) {
         )
       }
 
+      if (toolName === 'web_read') {
+        if (!agent) {
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization Bearer on the MCP transport or pay via x402.' })
+        }
+        return okResult(
+          await runActForMcpAgent(agent, 'web.fetch_markdown', {
+            url: toolArgs.url,
+            ...(toolArgs.maxChars ? { maxChars: toolArgs.maxChars } : {}),
+          })
+        )
+      }
+
       if (toolName === 'quorum_verify') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization Bearer on the MCP transport or pay via x402.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'oracle.quorum_verify', {
@@ -4879,7 +5434,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'generate_image') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'image.generate', {
@@ -4892,7 +5447,7 @@ async function handleRemoteMcp(req, res, ctx) {
 
       if (toolName === 'predict_arb_scan') {
         if (!agent) {
-          return okResult({ error: 'Authentication required', hint: 'Call register_agent first and pass apiKey!' })
+          return okResult({ error: 'Authentication required', hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.' })
         }
         return okResult(
           await runActForMcpAgent(agent, 'predict.arb_scan', {
@@ -4908,7 +5463,7 @@ async function handleRemoteMcp(req, res, ctx) {
         if (!agent) {
           return okResult({
             error: 'Authentication required',
-            hint: 'Call register_agent first and pass apiKey!',
+            hint: 'Use Authorization: Bearer <key> on the MCP transport, or pay keylessly with x402 PAYMENT-SIGNATURE.',
           })
         }
         const symbol = String(toolArgs.symbol || 'ETH-USD')
@@ -5183,12 +5738,17 @@ async function handleCreatorMcp(req, res, handle, ctx) {
   if (msg.method === 'tools/call') {
     const toolName = msg.params?.name
     const toolArgs = msg.params?.arguments || {}
-    const okResult = (obj) =>
-      sendJson(res, 200, {
+    const okResult = (obj) => {
+      const isErr = Boolean(obj && typeof obj === 'object' && (obj.ok === false || typeof obj.error === 'string'))
+      return sendJson(res, 200, {
         jsonrpc: '2.0',
         id: msg.id,
-        result: { content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] },
+        result: {
+          ...(isErr ? { isError: true } : {}),
+          content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }],
+        },
       })
+    }
 
     if (toolName === 'creator_info') {
       return okResult(storefront)
@@ -5220,6 +5780,7 @@ async function handleCreatorMcp(req, res, handle, ctx) {
     let buyerId
     let reservationId
     let isKeylessOmnibus = false
+    let x402CreditedNano = null
 
     if (paymentSig) {
       const challengeNano = reserveNano < 1_000n ? 1_000n : ((reserveNano + 999n) / 1000n) * 1000n
@@ -5238,9 +5799,9 @@ async function handleCreatorMcp(req, res, handle, ctx) {
       if (!credit.ok) return okResult({ ok: false, status: 402, error: credit.error })
       buyerId = credit.agentId
       isKeylessOmnibus = credit.isKeylessOmnibus
-      reservationId = ledger.reserve(buyerId, reserveNano, 'call')
+      x402CreditedNano = credit.creditedNano
+      reservationId = ledger.reserve(buyerId, reserveNano, 'call', null, credit.payerKey || null)
       if (!reservationId) {
-        if (isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(buyerId)
         return okResult({ ok: false, status: 402, error: 'Credited x402 amount insufficient for call' })
       }
     } else if (agent && !agent.banned) {
@@ -5288,7 +5849,9 @@ async function handleCreatorMcp(req, res, handle, ctx) {
     } catch (err) {
       return okResult({ ok: false, error: err.message })
     } finally {
-      if (isKeylessOmnibus) ledger.sweepAccountSpendableToTreasury(buyerId)
+      if (isKeylessOmnibus) {
+        sweepKeylessX402Dust(ledger, { buyerId, reservationId, isKeylessOmnibus, x402CreditedNano })
+      }
     }
   }
 
