@@ -171,10 +171,18 @@ export function createSwitchServer(opts = {}) {
   )
   /** @type {Map<string, number[]>} clientIp -> public funnel requests in last hour */
   const publicFunnelLimits = new Map()
-  /** @type {Map<string, number[]>} clientIp -> free /r/* and /q/* prefix timestamps in last 24h */
+  /** @type {Map<string, number[]>} clientIp/agent -> free /r/* and /q/* prefix timestamps in last 24h */
   const prefixFreeIpUsage = new Map()
   const maxFreePrefixCallsPerIpPerDay = Number(
-    opts.maxFreePrefixCallsPerIpPerDay ?? process.env.MAX_FREE_PREFIX_PER_IP_DAY ?? 3
+    opts.maxFreePrefixCallsPerIpPerDay ?? process.env.MAX_FREE_PREFIX_PER_IP_DAY ?? 25
+  )
+  const maxFreePrefixCallsPerAgentPerDay = Number(
+    opts.maxFreePrefixCallsPerAgentPerDay ?? process.env.MAX_FREE_PREFIX_PER_AGENT_DAY ?? 50
+  )
+  /** @type {Map<string, number[]>} clientIp -> free flagship trial timestamps in last 24h (separate from /r/ & /q/) */
+  const trialFreeIpUsage = new Map()
+  const maxFreeTrialCallsPerIpPerDay = Number(
+    opts.maxFreeTrialCallsPerIpPerDay ?? process.env.MAX_FREE_TRIAL_PER_IP_DAY ?? 10
   )
   /** @type {Map<string, { expiresAt: number, data: object }>} cached free preview responses */
   const previewCache = new Map()
@@ -194,6 +202,9 @@ export function createSwitchServer(opts = {}) {
       publicFunnelLimits,
       prefixFreeIpUsage,
       maxFreePrefixCallsPerIpPerDay,
+      maxFreePrefixCallsPerAgentPerDay,
+      trialFreeIpUsage,
+      maxFreeTrialCallsPerIpPerDay,
       previewCache,
       allowLoopbackInspectorForTest,
       proxySignerKey: opts.proxySignerKey ?? process.env.PROXY_SIGNER_EVM_KEY ?? '',
@@ -665,12 +676,27 @@ export function switch406BotPaywall() {
 
     const abortCtrl = createResponseAbortController(res)
     const acceptJson = String(req.headers.accept || '').includes('application/json')
-    const hasAuthHeader = Boolean(req.headers.authorization || req.headers['payment-signature'] || req.headers['x-payment'])
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    const bearerAgent = authenticateBearer(req, ledger)
+    const freeBucketKey = bearerAgent ? `agent:${bearerAgent.id}` : clientIp
+    const freeBucketLimit = bearerAgent ? ctx.maxFreePrefixCallsPerAgentPerDay : ctx.maxFreePrefixCallsPerIpPerDay
+    const canFreeRead =
+      !hasPaymentSig &&
+      (!bearerAgent || (!bearerAgent.banned && bearerAgent.spendableNano < router.estimateBuyerReserveNano('act:web.fetch_markdown', { url: targetUrl }))) &&
+      canUseIpWindow24h(ctx.prefixFreeIpUsage, freeBucketKey, freeBucketLimit)
 
-    if (!hasAuthHeader && canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)) {
+    if (canFreeRead) {
       try {
         const houseRes = await house.executeSkill('web.fetch_markdown', { url: targetUrl, maxChars: 16_000 })
-        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, freeBucketKey, freeBucketLimit)
+        const resetEpoch = String(Math.floor((Date.now() + 86_400_000) / 1000))
+        const rlHeaders = {
+          'X-Switch402-Mode': 'free_prefix',
+          'X-Switch402-Free-Remaining': String(remaining),
+          'X-RateLimit-Limit': String(freeBucketLimit),
+          'X-RateLimit-Remaining': String(remaining),
+          'X-RateLimit-Reset': resetEpoch,
+        }
         if (acceptJson) {
           sendJson(
             res,
@@ -679,23 +705,18 @@ export function switch406BotPaywall() {
               ok: true,
               mode: 'free_prefix',
               freeRemainingToday: remaining,
-              topupUrl: `${origin}/topup`,
+              freeLimitToday: freeBucketLimit,
+              streamPassUrl: `${origin}/v1/sessions/x402?amountUsd=0.25`,
               ...houseRes.output,
             },
-            {
-              'X-Switch402-Mode': 'free_prefix',
-              'X-Switch402-Free-Remaining': String(remaining),
-            }
+            rlHeaders
           )
         } else {
           const md = formatPrefixReaderMarkdown(origin, houseRes.output, {
             freeRemaining: remaining,
-            freeLimit: ctx.maxFreePrefixCallsPerIpPerDay,
+            freeLimit: freeBucketLimit,
           })
-          sendMarkdown(res, 200, md, {
-            'X-Switch402-Mode': 'free_prefix',
-            'X-Switch402-Free-Remaining': String(remaining),
-          })
+          sendMarkdown(res, 200, md, rlHeaders)
         }
       } catch (err) {
         sendJson(res, 502, { error: err.message })
@@ -704,7 +725,6 @@ export function switch406BotPaywall() {
     }
 
     const capability = 'act:web.fetch_markdown'
-    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (hasPaymentSig && !router.canFulfill(capability)) {
       sendJson(res, 503, { error: `No online P2P seller or House upstream available for ${capability} — your x402 payment was NOT settled.` })
       return
@@ -775,12 +795,27 @@ export function switch406BotPaywall() {
 
     const abortCtrl = createResponseAbortController(res)
     const acceptJson = String(req.headers.accept || '').includes('application/json')
-    const hasAuthHeader = Boolean(req.headers.authorization || req.headers['payment-signature'] || req.headers['x-payment'])
+    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
+    const bearerAgent = authenticateBearer(req, ledger)
+    const freeBucketKey = bearerAgent ? `agent:${bearerAgent.id}` : clientIp
+    const freeBucketLimit = bearerAgent ? ctx.maxFreePrefixCallsPerAgentPerDay : ctx.maxFreePrefixCallsPerIpPerDay
+    const canFreeQuery =
+      !hasPaymentSig &&
+      (!bearerAgent || (!bearerAgent.banned && bearerAgent.spendableNano < router.estimateBuyerReserveNano('act:web.deep_extract', { q: queryText }))) &&
+      canUseIpWindow24h(ctx.prefixFreeIpUsage, freeBucketKey, freeBucketLimit)
 
-    if (!hasAuthHeader && canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)) {
+    if (canFreeQuery) {
       try {
         const houseRes = await house.executeSkill('web.deep_extract', { q: queryText, maxPages: 2, maxCharsPerPage: 3000 })
-        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+        const remaining = recordIpWindow24h(ctx.prefixFreeIpUsage, freeBucketKey, freeBucketLimit)
+        const resetEpoch = String(Math.floor((Date.now() + 86_400_000) / 1000))
+        const rlHeaders = {
+          'X-Switch402-Mode': 'free_prefix',
+          'X-Switch402-Free-Remaining': String(remaining),
+          'X-RateLimit-Limit': String(freeBucketLimit),
+          'X-RateLimit-Remaining': String(remaining),
+          'X-RateLimit-Reset': resetEpoch,
+        }
         if (acceptJson) {
           sendJson(
             res,
@@ -789,23 +824,18 @@ export function switch406BotPaywall() {
               ok: true,
               mode: 'free_prefix',
               freeRemainingToday: remaining,
-              topupUrl: `${origin}/topup`,
+              freeLimitToday: freeBucketLimit,
+              streamPassUrl: `${origin}/v1/sessions/x402?amountUsd=0.25`,
               ...houseRes.output,
             },
-            {
-              'X-Switch402-Mode': 'free_prefix',
-              'X-Switch402-Free-Remaining': String(remaining),
-            }
+            rlHeaders
           )
         } else {
           const md = formatPrefixQueryMarkdown(origin, houseRes.output, {
             freeRemaining: remaining,
-            freeLimit: ctx.maxFreePrefixCallsPerIpPerDay,
+            freeLimit: freeBucketLimit,
           })
-          sendMarkdown(res, 200, md, {
-            'X-Switch402-Mode': 'free_prefix',
-            'X-Switch402-Free-Remaining': String(remaining),
-          })
+          sendMarkdown(res, 200, md, rlHeaders)
         }
       } catch (err) {
         sendJson(res, 502, { error: err.message })
@@ -814,7 +844,6 @@ export function switch406BotPaywall() {
     }
 
     const capability = 'act:web.deep_extract'
-    const hasPaymentSig = Boolean(req.headers['payment-signature'] || req.headers['x-payment'])
     if (hasPaymentSig && !router.canFulfill(capability)) {
       sendJson(res, 503, { error: `No online P2P seller or House upstream available for ${capability} — your x402 payment was NOT settled.` })
       return
@@ -1210,11 +1239,193 @@ export function switch406BotPaywall() {
       version: '0.3.0',
       description: 'Switch406 remote MCP server — keyless x402 intelligence grid for agents',
       endpoint: `${origin}/mcp`,
+      leanEndpoint: `${origin}/mcp?profile=lean`,
       transport: 'streamable-http',
-      authentication: 'none — per-call x402 (Base USDC) or Bearer ag_live/ag_sub key',
+      authentication: 'none — free trial, per-call x402 (Base/Solana USDC), or Bearer ag_live/ag_sub key',
       registry: 'com.switch406/switch406',
       openapi: `${origin}/openapi.json`,
+      openaiTools: `${origin}/v1/tools/openai`,
+      anthropicTools: `${origin}/v1/tools/anthropic`,
     })
+    return
+  }
+
+  if (
+    method === 'GET' &&
+    (pathname === '/v1/tools/openai' ||
+      pathname === '/v1/tools/anthropic' ||
+      pathname === '/.well-known/agent-tools.json')
+  ) {
+    const coreTools = [
+      {
+        name: 'token_verdict',
+        skill: 'token.verdict',
+        method: 'POST',
+        endpoint: `${origin}/v1/act/token.verdict`,
+        fastEndpoint: `${origin}/v1/fast/token.verdict`,
+        priceUsd: '0.010',
+        description:
+          'Pre-trade token safety verdict (Base, Solana, ETH, Arb, BSC): compact JSON with grade (A-F), action (BUY_OK|CAUTION|AVOID), safety/momentum scores, liquidity, and honeypot flags. $0 if no on-chain data; free 304 Not Modified polling via ETag.',
+        parameters: {
+          type: 'object',
+          properties: {
+            address: { type: 'string', description: 'Token contract address (0x... EVM or Base58 Solana mint)' },
+            chain: { type: 'string', description: 'base (default for 0x), solana, ethereum, arbitrum, or bsc' },
+            verbose: { type: 'boolean', description: 'Include full raw DEX/GoPlus detail object (default false)' },
+          },
+          required: ['address'],
+        },
+      },
+      {
+        name: 'predict_arb_scan',
+        skill: 'predict.arb_scan',
+        method: 'POST',
+        endpoint: `${origin}/v1/act/predict.arb_scan`,
+        fastEndpoint: `${origin}/v1/fast/predict.arb_scan`,
+        priceUsd: '0.020',
+        description:
+          'Live Polymarket + Kalshi real-money prediction-market arbitrage & wide-spread scanner. Cached upstream feeds prevent 429s; free 304 Not Modified polling via ETag.',
+        parameters: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Optional topic filter (e.g. "fed", "btc", "election")' },
+            minVolume24hUsd: { type: 'number', description: 'Min 24h USD volume (default 5000)' },
+            minLiquidityUsd: { type: 'number', description: 'Min USD liquidity (default 2000)' },
+            limit: { type: 'number', description: 'Max items per bucket (1-30, default 15)' },
+            includePlayMoney: { type: 'boolean', description: 'Include Manifold play-money markets (default false)' },
+          },
+        },
+      },
+      {
+        name: 'web_read',
+        skill: 'web.fetch_markdown',
+        method: 'GET',
+        endpoint: `${origin}/r/<url>`,
+        restEndpoint: `${origin}/v1/act/web.fetch_markdown`,
+        priceUsd: '0.008',
+        description:
+          'Zero-SDK clean Markdown URL reader (25 free calls/day/IP, 50/day with free registered key, then $0.008 via x402 or Bearer).',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'Public http(s) URL to fetch as clean Markdown' },
+            maxChars: { type: 'number', description: 'Max characters to return (default 16000)' },
+          },
+          required: ['url'],
+        },
+      },
+      {
+        name: 'deep_extract',
+        skill: 'web.deep_extract',
+        method: 'POST',
+        endpoint: `${origin}/v1/act/web.deep_extract`,
+        fastEndpoint: `${origin}/v1/fast/web.deep_extract`,
+        priceUsd: '0.015',
+        description:
+          'One-call keyless web search + concurrent clean Markdown extraction from top 3 URLs ($0.00 auto-refund if 0 pages extracted).',
+        parameters: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Search query' },
+            maxPages: { type: 'number', description: 'Top distinct pages to extract (1-3, default 3)' },
+            maxCharsPerPage: { type: 'number', description: 'Max characters per page (default 4000)' },
+          },
+          required: ['q'],
+        },
+      },
+      {
+        name: 'batch_screen',
+        skill: 'batch',
+        method: 'POST',
+        endpoint: `${origin}/v1/batch`,
+        priceUsd: '0.001_nonmatch',
+        description:
+          'Parallel signal-gated batch screening (1..25 items for token.verdict, chain.alpha_scan, predict.arb_scan, web.search, web.fetch_markdown, market.quote). Non-matching items pay only $0.001 screening fee.',
+        parameters: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  skill: { type: 'string' },
+                  input: { type: 'object' },
+                },
+                required: ['skill', 'input'],
+              },
+            },
+            onlyFullChargeWhere: { type: 'string', description: 'Optional filter expression, e.g. "safetyScore >= 70"' },
+          },
+          required: ['items'],
+        },
+      },
+    ]
+
+    const execution = {
+      mcpEndpoint: `${origin}/mcp?profile=lean`,
+      streamPassEndpoint: `${origin}/v1/sessions/x402?amountUsd=0.25`,
+      registerEndpoint: `${origin}/v1/agents/register`,
+      freeTier: {
+        webReaderAndSearchPerIpDay: ctx.maxFreePrefixCallsPerIpPerDay,
+        webReaderAndSearchPerRegisteredAgentDay: ctx.maxFreePrefixCallsPerAgentPerDay,
+        flagshipTrialsPerIpDay: ctx.maxFreeTrialCallsPerIpPerDay,
+        etagNotModifiedPollingCostUsd: '0.000000',
+      },
+      authModes: ['free_trial', 'x402_base_usdc', 'x402_solana_usdc', 'bearer_stream_pass', 'lightning_bolt11'],
+    }
+
+    if (pathname === '/v1/tools/openai') {
+      sendJson(
+        res,
+        200,
+        {
+          format: 'openai',
+          origin,
+          tools: coreTools.map((t) => ({
+            type: 'function',
+            function: { name: t.name, description: t.description, parameters: t.parameters },
+          })),
+          execution,
+        },
+        { 'Cache-Control': 'public, max-age=300' }
+      )
+      return
+    }
+    if (pathname === '/v1/tools/anthropic') {
+      sendJson(
+        res,
+        200,
+        {
+          format: 'anthropic',
+          origin,
+          tools: coreTools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            input_schema: t.parameters,
+          })),
+          execution,
+        },
+        { 'Cache-Control': 'public, max-age=300' }
+      )
+      return
+    }
+    sendJson(
+      res,
+      200,
+      {
+        schemaVersion: '1.0',
+        name: 'Switch406',
+        origin,
+        openaiToolsUrl: `${origin}/v1/tools/openai`,
+        anthropicToolsUrl: `${origin}/v1/tools/anthropic`,
+        mcpUrl: `${origin}/mcp?profile=lean`,
+        x402DiscoveryUrl: `${origin}/.well-known/x402.json`,
+        execution,
+        tools: coreTools,
+      },
+      { 'Cache-Control': 'public, max-age=300' }
+    )
     return
   }
 
@@ -2027,13 +2238,14 @@ export function switch406BotPaywall() {
       : null
     const cacheHit = cacheCfg && cacheMaxAgeMs ? ctx.notarizedCache.get(skill, input, cacheMaxAgeMs) : null
     const cacheEtag = cacheHit?.outputSha256 ? `"${cacheHit.outputSha256}"` : null
-    if (isFastRoute && cacheHit && cacheEtag) {
+    if (cacheHit && cacheEtag) {
       const inm = String(req.headers['if-none-match'] || '')
       if (inm.split(',').map((x) => x.trim()).includes(cacheEtag)) {
         res.writeHead(304, {
           ETag: cacheEtag,
           'Cache-Control': `public, max-age=${Math.max(1, Math.floor((cacheCfg.defaultMaxAgeMs || 60_000) / 1000))}`,
           'X-Switch402-Cache': 'not-modified-free',
+          'X-Switch402-Cost-Usd': '0.000000',
         })
         res.end()
         return
@@ -2115,11 +2327,11 @@ export function switch406BotPaywall() {
       !hasPaymentSig &&
       cacheHit &&
       anonymousTrialSkills.has(skill) &&
-      canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+      canUseIpWindow24h(ctx.trialFreeIpUsage, clientIp, ctx.maxFreeTrialCallsPerIpPerDay)
     ) {
       const startedAt = Date.now()
       ctx.notarizedCache.markHit(skill, input)
-      const trialRemaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+      const trialRemaining = recordIpWindow24h(ctx.trialFreeIpUsage, clientIp, ctx.maxFreeTrialCallsPerIpPerDay)
       const latencyMs = Date.now() - startedAt
       sendJson(res, 200, {
         ok: true,
@@ -2132,14 +2344,18 @@ export function switch406BotPaywall() {
         ...(wantsCompactOutput ? { responseFormat: 'compact' } : {}),
         _billing: {
           trialRemainingToday: trialRemaining,
+          trialLimitToday: ctx.maxFreeTrialCallsPerIpPerDay,
           freeTrialIncludesCachedFlagshipCalls: true,
           liveTrialOnMcp: `${origin}/mcp?profile=lean`,
           streamPass: `${origin}/v1/sessions/x402?amountUsd=0.25`,
-          topupUrl: `${origin}/topup`,
+          earnCreditsAutonomous: `npx switch402 serve --oracle --server ${origin}`,
         },
       }, {
         'X-Switch402-Mode': 'free_trial_cache',
         'X-Switch402-Cost-Usd': '0.000000',
+        'X-RateLimit-Limit': String(ctx.maxFreeTrialCallsPerIpPerDay),
+        'X-RateLimit-Remaining': String(trialRemaining),
+        'X-RateLimit-Reset': String(Math.floor((Date.now() + 86_400_000) / 1000)),
         ...(cacheEtag ? { ETag: cacheEtag, 'X-Switch402-Cache': 'hit' } : {}),
       })
       return
@@ -2301,13 +2517,17 @@ export function switch406BotPaywall() {
                 maxPriceUsd,
                 signal: abortCtrl.signal,
               })
+        let storedCacheEntry = null
         if (cacheCfg && out.mode === 'house_fallback') {
-          ctx.notarizedCache.put(skill, input, {
+          storedCacheEntry = ctx.notarizedCache.put(skill, input, {
             output: out.output,
             sourceReceiptId: out.settlement.receiptId,
             provider: out.provider,
             mode: out.mode,
           })
+        }
+        if (storedCacheEntry?.outputSha256) {
+          out.responseEtag = `"${storedCacheEntry.outputSha256}"`
         }
       }
       const rebate = cacheHit
@@ -2356,7 +2576,11 @@ export function switch406BotPaywall() {
           'X-Switch402-Mode': out.mode,
           'X-Switch402-Provider': out.provider,
           'X-Switch402-Cost-Usd': nanoToUsd(out.settlement.grossNano, 6),
-          ...(cacheHit && cacheEtag ? { ETag: cacheEtag, 'X-Switch402-Cache': 'hit' } : {}),
+          ...(cacheHit && cacheEtag
+            ? { ETag: cacheEtag, 'X-Switch402-Cache': 'hit' }
+            : out.responseEtag
+              ? { ETag: out.responseEtag, 'X-Switch402-Cache': 'miss' }
+              : {}),
           ...(rebate ? { 'X-Switch402-Rebate-Usd': rebate.rebateUsd } : {}),
           ...(authResult.paymentResponseHeader
             ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader }
@@ -4869,6 +5093,7 @@ async function handleRemoteMcp(req, res, ctx) {
         fix: {
           action: 'pay the x402 challenge, then resend this exact MCP tools/call request with the PAYMENT-SIGNATURE HTTP header',
           streamPass: `POST ${origin}/v1/sessions/x402?amountUsd=0.25 once, then use Authorization: Bearer <ag_sub_key> on the MCP transport`,
+          earnCreditsAutonomous: `npx switch402 serve --oracle --server ${origin}`,
           topupPage: `${origin}/topup`,
         },
         x402: challenge.body,
@@ -4878,7 +5103,7 @@ async function handleRemoteMcp(req, res, ctx) {
         const trialSkills = new Set(['token.verdict', 'chain.alpha_scan', 'web.fetch_markdown', 'web.deep_extract', 'predict.arb_scan'])
         const canTrialLive =
           trialSkills.has(skill) &&
-          canUseIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+          canUseIpWindow24h(ctx.trialFreeIpUsage, clientIp, ctx.maxFreeTrialCallsPerIpPerDay)
         if (!canTrialLive) return paymentRequired
         try {
           const startedAt = Date.now()
@@ -4900,7 +5125,7 @@ async function handleRemoteMcp(req, res, ctx) {
             }
           }
           const latencyMs = Date.now() - startedAt
-          trialRemaining = recordIpWindow24h(ctx.prefixFreeIpUsage, clientIp, ctx.maxFreePrefixCallsPerIpPerDay)
+          trialRemaining = recordIpWindow24h(ctx.trialFreeIpUsage, clientIp, ctx.maxFreeTrialCallsPerIpPerDay)
           router.recordLatency(capability, latencyMs)
           return {
             ok: true,

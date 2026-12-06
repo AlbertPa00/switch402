@@ -1,0 +1,24 @@
+{
+  "name": "@switch406/plugin-eliza",
+  "version": "0.1.0",
+  "description": "Zero-dependency ElizaOS, OpenAI, and Vercel AI SDK agent plugin for Switch406 (token_verdict, predict_arb_scan, web_read, deep_extract, batch_screen).",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "keywords": [
+    "elizaos",
+    "elizaos-plugin",
+    "x402",
+    "ai-agents",
+    "mcp",
+    "switch406",
+    "polymarket",
+    "token-safety"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

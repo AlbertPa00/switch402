@@ -32,15 +32,18 @@ ${origin}
 - Full endpoint text dump: ${origin}/llms-full.txt
 - x402 payment discovery: ${origin}/.well-known/x402 and ${origin}/.well-known/x402.json
 - A2A agent card: ${origin}/.well-known/agent.json (also /.well-known/agent-card.json)
-- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp?profile=lean for a focused 8-9 tool context, or POST ${origin}/mcp?profile=full for the full economy OS — manifest at ${origin}/.well-known/mcp.json. Paid MCP tools accept transport Bearer keys or per-call x402 PAYMENT-SIGNATURE; unauthenticated flagship tools include a small IP-limited real-data trial.
-- Zero-dependency Python SDK: pip install switch406 (packages/python) | Node CLI/MCP: npx switch402-mcp
+- Remote MCP server (streamable HTTP, initialize works unauthenticated): POST ${origin}/mcp?profile=lean for a focused 8-tool context, or POST ${origin}/mcp?profile=full for the full economy OS — manifest at ${origin}/.well-known/mcp.json. Paid MCP tools accept transport Bearer keys or per-call x402 PAYMENT-SIGNATURE; unauthenticated flagship tools include 10 free IP-limited real-data trials/day.
+- Native LLM tool schemas (drop straight into OpenAI / Anthropic / LangGraph / CrewAI): GET ${origin}/v1/tools/openai · GET ${origin}/v1/tools/anthropic · GET ${origin}/.well-known/agent-tools.json
+- Zero-dependency Python SDK + Universal Agent Toolkit: pip install switch406 (packages/python) | Node CLI/MCP: npx switch402-mcp | ElizaOS/TS plugin: packages/eliza-plugin
 - Free interactive API testers: ${origin}/scan and ${origin}/x402-tester — live ledger stats: ${origin}/health
 
-## 0. Zero-SDK Instant URL Prefix Reader & Grounded Models
-- Drop-in URL-prefix Markdown reader (3 free reads/day/IP, then $0.008/call via x402 or Bearer key):
+## 0. Zero-SDK Instant URL Prefix Reader, Free Tier & Grounded Models
+- Drop-in URL-prefix Markdown reader (25 free reads/day/IP, 50/day with free registered key, then $0.008/call via x402 or Bearer key; X-RateLimit-* headers included):
   GET ${origin}/r/https://polymarket.com
-- Drop-in URL-prefix Search + Multi-Page Deep Extract (3 free calls/day/IP, then $0.015/call):
+- Drop-in URL-prefix Search + Multi-Page Deep Extract (25 free calls/day/IP, 50/day registered, then $0.015/call):
   GET ${origin}/q/polymarket+fed+rate+odds
+- Zero-Cost Change Polling (ETag / If-None-Match -> HTTP 304 Not Modified = $0.00 on /v1/fast/* and /v1/act/* cache hits):
+  Send If-None-Match from any prior token.verdict / predict.arb_scan / web.deep_extract response — pay ONLY when data changes.
 - Grounded OpenAI SDK Models (append :predict, :alpha, or :web to any model on POST /v1/chat/completions):
   openai/gpt-4o-mini:predict   -> auto-runs predict.arb_scan (+$0.020) and grounds reply with live Polymarket/Kalshi + Ed25519 receipt
   openai/gpt-4o-mini:alpha     -> extracts 0x/Solana token from prompt, runs chain.alpha_scan (+$0.025), and grounds reply

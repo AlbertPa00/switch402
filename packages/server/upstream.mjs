@@ -148,9 +148,16 @@ function computeVerdictFields(report, rawAddress) {
         : grade === 'C'
           ? `Mixed signals (score ${safety ?? 'n/a'}). Size down or skip if risk-averse.`
           : `Poor safety profile (score ${safety ?? 'n/a'}). High probability of loss — avoid.`
+  const action =
+    flags.includes('honeypot') || !hasMarket || grade === 'D' || grade === 'F'
+      ? 'AVOID'
+      : grade === 'C'
+        ? 'CAUTION'
+        : 'BUY_OK'
   return {
     noData,
     grade,
+    action,
     flags,
     verdictOut: {
       token: {
@@ -160,6 +167,7 @@ function computeVerdictFields(report, rawAddress) {
         name: report?.token?.name || report?.market?.baseTokenName || null,
       },
       grade,
+      action,
       oneLiner,
       safetyScore: report?.safetyScore ?? null,
       momentumScore: report?.momentumScore ?? null,
@@ -334,12 +342,13 @@ export class HouseUpstream {
         example: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' },
       },
       'token.verdict': {
-        description: 'Pre-trade token verdict for trading agents: letter grade (A-F), one-line verdict, safety score, honeypot/tax flags, liquidity and momentum for any Base, Solana, Ethereum, Arbitrum or BSC token. $0.00 charged if no on-chain data exists. Use before every swap.',
+        description: 'Pre-trade token verdict for trading agents: compact decision JSON (grade A-F, action BUY_OK|CAUTION|AVOID, one-line verdict, safety/momentum scores, honeypot/tax flags, liquidity) for any Base, Solana, Ethereum, Arbitrum or BSC token. $0.00 charged if no on-chain data exists. Pass verbose:true for full raw DEX/security dump.',
         inputSchema: {
           type: 'object',
           properties: {
             address: { type: 'string', description: 'Token contract address (0x... EVM or Base58 Solana mint)' },
             chain: { type: 'string', description: 'Chain: base (default for 0x), solana (auto for Base58), ethereum, arbitrum, bsc' },
+            verbose: { type: 'boolean', description: 'Optional: include full raw DEX/GoPlus detail object (default false for compact token-efficient output)' },
           },
           required: ['address'],
         },
@@ -392,7 +401,7 @@ export class HouseUpstream {
         example: { url: 'https://example.com', quorumSize: 3 },
       },
       'predict.arb_scan': {
-        description: 'Live Polymarket + Kalshi prediction-market scanner: Dutch-book multi-outcome sum deviations, cross-venue probability spreads, and wide market-maker spreads',
+        description: 'Live Polymarket + Kalshi real-money prediction-market scanner: Dutch-book multi-outcome sum deviations, cross-venue probability spreads, and wide market-maker spreads',
         inputSchema: {
           type: 'object',
           properties: {
@@ -400,6 +409,7 @@ export class HouseUpstream {
             minVolume24hUsd: { type: 'number', description: 'Minimum 24h USD volume filter (default 5000)' },
             minLiquidityUsd: { type: 'number', description: 'Minimum USD liquidity filter (default 2000)' },
             limit: { type: 'number', description: 'Max opportunities per section (1-30, default 15)' },
+            includePlayMoney: { type: 'boolean', description: 'Optional: include Manifold play-money markets in crossVenueMatches (default false)' },
           },
         },
         example: { q: 'fed', limit: 10 },
@@ -990,6 +1000,7 @@ export class HouseUpstream {
       case 'token.verdict': {
         const rawAddress = String(input.address ?? input.token ?? '').trim()
         const rawChain = String(input.chain || '').trim().toLowerCase()
+        const verbose = Boolean(input.verbose)
         const report = await fetchAlphaScanReport(rawAddress, rawChain)
         const v = computeVerdictFields(report, rawAddress)
         if (v.noData) {
@@ -997,7 +1008,7 @@ export class HouseUpstream {
         }
         return {
           wholesaleNano,
-          output: { ...v.verdictOut, detail: report },
+          output: verbose ? { ...v.verdictOut, detail: report } : v.verdictOut,
         }
       }
 
@@ -2787,6 +2798,7 @@ export function buildPredictionArbScan({
   minVolume24hUsd = 5000,
   minLiquidityUsd = 2000,
   limit = 15,
+  includePlayMoney = false,
   sources = [],
 }) {
   const qLower = String(query || '').trim().toLowerCase()
@@ -2942,33 +2954,57 @@ export function buildPredictionArbScan({
     }
   }
 
-  // 3. Normalize Manifold binary markets as a third live probability venue.
+  // 3. Normalize Manifold binary markets only when includePlayMoney is explicitly requested.
   const manifoldCandidates = []
-  for (const mm of manifoldMarkets || []) {
-    const title = String(mm?.question || '')
-    if (!title) continue
-    if (qLower && !title.toLowerCase().includes(qLower) && !String(mm?.slug || '').toLowerCase().includes(qLower)) continue
-    if (String(mm?.outcomeType || '').toUpperCase() !== 'BINARY' || mm?.isResolved) continue
-    const prob = Number(mm?.probability)
-    if (!Number.isFinite(prob) || prob <= 0 || prob >= 1) continue
-    manifoldCandidates.push(
-      normalizeCrossVenueCandidate({
-        venue: 'manifold',
-        title,
-        eventTitle: title,
-        slug: mm.slug,
-        url: mm.url || (mm.slug ? `https://manifold.markets/${mm.creatorUsername || 'Manifold'}/${mm.slug}` : 'https://manifold.markets'),
-        yesProb: prob,
-        volume24hUsd: Number(mm?.volume24Hours || 0),
-        liquidityUsd: Number(mm?.totalLiquidity || 0),
-      })
-    )
+  if (includePlayMoney) {
+    for (const mm of manifoldMarkets || []) {
+      const title = String(mm?.question || '')
+      if (!title) continue
+      if (qLower && !title.toLowerCase().includes(qLower) && !String(mm?.slug || '').toLowerCase().includes(qLower)) continue
+      if (String(mm?.outcomeType || '').toUpperCase() !== 'BINARY' || mm?.isResolved) continue
+      const prob = Number(mm?.probability)
+      if (!Number.isFinite(prob) || prob <= 0 || prob >= 1) continue
+      manifoldCandidates.push(
+        normalizeCrossVenueCandidate({
+          venue: 'manifold',
+          title,
+          eventTitle: title,
+          slug: mm.slug,
+          url: mm.url || (mm.slug ? `https://manifold.markets/${mm.creatorUsername || 'Manifold'}/${mm.slug}` : 'https://manifold.markets'),
+          yesProb: prob,
+          volume24hUsd: Number(mm?.volume24Hours || 0),
+          liquidityUsd: Number(mm?.totalLiquidity || 0),
+        })
+      )
+    }
   }
 
-  // 4. Match similar binary questions across all distinct venue pairs. DF-weighted token
-  // similarity suppresses generic shared wording ("win the 2028 presidential election")
-  // while numeric/polarity guards prevent inverse or different-strike contracts from
-  // being displayed as arbitrage.
+  // Extract capitalized multi-letter proper-noun tokens (excluding sentence-start question words)
+  // so distinct people/teams in otherwise identical templates ("Will Marine Tondelier win..." vs
+  // "Will Marine Le Pen win...") never false-match as cross-venue arbitrage.
+  const extractEntityTokens = (rawTitle) => {
+    const ignore = new Set([
+      'will', 'does', 'did', 'can', 'could', 'would', 'should', 'what', 'when', 'where', 'who',
+      'which', 'the', 'before', 'after', 'by', 'in', 'on', 'at', 'of', 'to', 'for', 'and', 'or',
+      'yes', 'no', 'win', 'wins', 'president', 'presidential', 'election', 'championship', 'cup',
+      'league', 'season', 'january', 'february', 'march', 'april', 'may', 'june', 'july',
+      'august', 'september', 'october', 'november', 'december', 'usd', 'fed', 'rate', 'rates',
+    ])
+    const words = String(rawTitle || '').match(/\b[A-Z][a-zA-Z]{2,}\b/g) || []
+    return new Set(words.map((w) => w.toLowerCase()).filter((w) => !ignore.has(w)))
+  }
+  const hasDistinctEntityConflict = (titleA, titleB) => {
+    const entA = extractEntityTokens(titleA)
+    const entB = extractEntityTokens(titleB)
+    if (entA.size === 0 || entB.size === 0) return false
+    const onlyA = [...entA].filter((x) => !entB.has(x))
+    const onlyB = [...entB].filter((x) => !entA.has(x))
+    return onlyA.length > 0 && onlyB.length > 0
+  }
+
+  // 4. Match similar binary questions across distinct real-money venue pairs. DF-weighted token
+  // similarity suppresses generic shared wording while numeric/polarity/entity guards prevent
+  // inverse, different-strike, or different-candidate contracts from showing as arbitrage.
   const allCandidates = [...binaryCandidates, ...kalshiCandidates, ...manifoldCandidates]
   const compareTitles = buildWeightedTitleComparator(allCandidates)
   const crossVenueMatches = []
@@ -2978,9 +3014,10 @@ export function buildPredictionArbScan({
       const b = allCandidates[j]
       if (!a || !b || a.venue === b.venue) continue
       if (hasNumericMismatch(a.title, b.title) || hasInvertedMeaning(a.tokens, b.tokens)) continue
+      if (hasDistinctEntityConflict(a.title, b.title)) continue
       const weighted = compareTitles(a, b)
       const sim = weighted.score
-      if (sim < 0.68) continue
+      if (sim < 0.78) continue
       if (sim < 0.9 && weighted.rareIntersectionWeight <= 0) continue
       const diffBps = Math.round((a.yesProb - b.yesProb) * 10_000)
       const lower = diffBps > 0 ? b : a
@@ -3066,31 +3103,59 @@ async function fetchKalshiOpenMarkets({ maxPages = 1, pageLimit = 100 } = {}) {
   return markets
 }
 
+let polymarketEventsCache = null
+let polymarketInFlight = null
 let kalshiOpenMarketsCache = null
+let kalshiInFlight = null
 let kalshiCooldownUntilMs = 0
 
+const POLYMARKET_FRESH_TTL_MS = 60_000
+const KALSHI_FRESH_TTL_MS = 90_000
+
 /**
- * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API + Manifold Markets.
+ * Fetch live prediction markets from Polymarket Gamma API + Kalshi public API (plus optional Manifold play-money).
+ * Uses fresh TTL caches + single-flight coalescing so high agent concurrency never stampedes upstream APIs into 429s.
  */
 export async function fetchPredictionArbScan(input = {}) {
+  const includePlayMoney = Boolean(input.includePlayMoney)
   let kalshiStale = false
-  const [pmRes, kaRes, mfRes] = await Promise.all([
+  let polymarketCached = false
+  let kalshiCached = false
+
+  const tasks = [
     timedSource('polymarket', async () => {
-      const r = await fetch(
-        'https://gamma-api.polymarket.com/events?active=true&closed=false&limit=40&order=volume24hr&ascending=false',
-        {
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
-          },
-          signal: AbortSignal.timeout(10_000),
-        }
-      )
-      if (!r.ok) throw new Error(`Polymarket HTTP ${r.status}`)
-      const data = await r.json()
-      return Array.isArray(data) ? data : []
+      if (polymarketEventsCache && Date.now() - polymarketEventsCache.fetchedAtMs < POLYMARKET_FRESH_TTL_MS) {
+        polymarketCached = true
+        return polymarketEventsCache.events
+      }
+      if (!polymarketInFlight) {
+        polymarketInFlight = (async () => {
+          const r = await fetch(
+            'https://gamma-api.polymarket.com/events?active=true&closed=false&limit=40&order=volume24hr&ascending=false',
+            {
+              headers: {
+                Accept: 'application/json',
+                'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+              },
+              signal: AbortSignal.timeout(10_000),
+            }
+          )
+          if (!r.ok) throw new Error(`Polymarket HTTP ${r.status}`)
+          const data = await r.json()
+          const events = Array.isArray(data) ? data : []
+          polymarketEventsCache = { events, fetchedAtMs: Date.now() }
+          return events
+        })().finally(() => {
+          polymarketInFlight = null
+        })
+      }
+      return polymarketInFlight
     }),
     timedSource('kalshi', async () => {
+      if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < KALSHI_FRESH_TTL_MS) {
+        kalshiCached = true
+        return kalshiOpenMarketsCache.markets
+      }
       if (Date.now() < kalshiCooldownUntilMs) {
         if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
           kalshiStale = true
@@ -3098,53 +3163,68 @@ export async function fetchPredictionArbScan(input = {}) {
         }
         throw new Error('Kalshi HTTP 429 cooldown')
       }
-      try {
-        const markets = await fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 100 })
-        kalshiOpenMarketsCache = { markets, fetchedAtMs: Date.now() }
-        return markets
-      } catch (err) {
-        if (Number(err?.status) === 429 || /HTTP 429/.test(String(err?.message || ''))) {
-          kalshiCooldownUntilMs = Date.now() + 10 * 60_000
-        }
-        if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
-          kalshiStale = true
-          return kalshiOpenMarketsCache.markets
-        }
-        throw err
+      if (!kalshiInFlight) {
+        kalshiInFlight = (async () => {
+          try {
+            const markets = await fetchKalshiOpenMarkets({ maxPages: 1, pageLimit: 100 })
+            kalshiOpenMarketsCache = { markets, fetchedAtMs: Date.now() }
+            return markets
+          } catch (err) {
+            if (Number(err?.status) === 429 || /HTTP 429/.test(String(err?.message || ''))) {
+              kalshiCooldownUntilMs = Date.now() + 10 * 60_000
+            }
+            if (kalshiOpenMarketsCache && Date.now() - kalshiOpenMarketsCache.fetchedAtMs < 30 * 60_000) {
+              kalshiStale = true
+              return kalshiOpenMarketsCache.markets
+            }
+            throw err
+          }
+        })().finally(() => {
+          kalshiInFlight = null
+        })
       }
+      return kalshiInFlight
     }),
-    timedSource('manifold', async () => {
-      const r = await fetch('https://api.manifold.markets/v0/search-markets?sort=24-hour-vol&filter=open&contractType=BINARY&limit=100&term=', {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
-        },
-        signal: AbortSignal.timeout(10_000),
-      })
-      if (!r.ok) throw new Error(`Manifold HTTP ${r.status}`)
-      const data = await r.json()
-      const rows = Array.isArray(data) ? data : []
-      rows.sort((a, b) => Number(b?.volume24Hours || 0) - Number(a?.volume24Hours || 0))
-      return rows
-    }),
-  ])
+  ]
 
-  if (!pmRes.ok && !kaRes.ok && !mfRes.ok) {
-    throw new Error(`Prediction venues unreachable: ${pmRes.error}; ${kaRes.error}; ${mfRes.error}`)
+  if (includePlayMoney) {
+    tasks.push(
+      timedSource('manifold', async () => {
+        const r = await fetch('https://api.manifold.markets/v0/search-markets?sort=24-hour-vol&filter=open&contractType=BINARY&limit=100&term=', {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'Switch406-ArbScanner/1.0 (+https://switch406.com)',
+          },
+          signal: AbortSignal.timeout(10_000),
+        })
+        if (!r.ok) throw new Error(`Manifold HTTP ${r.status}`)
+        const data = await r.json()
+        const rows = Array.isArray(data) ? data : []
+        rows.sort((a, b) => Number(b?.volume24Hours || 0) - Number(a?.volume24Hours || 0))
+        return rows
+      })
+    )
+  }
+
+  const [pmRes, kaRes, mfRes = null] = await Promise.all(tasks)
+
+  if (!pmRes.ok && !kaRes.ok && (!mfRes || !mfRes.ok)) {
+    throw new Error(`Prediction venues unreachable: ${pmRes.error}; ${kaRes.error}${mfRes ? `; ${mfRes.error}` : ''}`)
   }
 
   return buildPredictionArbScan({
     polymarketEvents: pmRes.ok ? pmRes.data : [],
     kalshiEvents: kaRes.ok ? kaRes.data : [],
-    manifoldMarkets: mfRes.ok ? mfRes.data : [],
+    manifoldMarkets: mfRes && mfRes.ok ? mfRes.data : [],
     query: String(input.q || input.query || '').trim(),
     minVolume24hUsd: input.minVolume24hUsd ?? 5000,
     minLiquidityUsd: input.minLiquidityUsd ?? 2000,
     limit: input.limit ?? 15,
+    includePlayMoney,
     sources: [
-      { name: pmRes.name, ok: pmRes.ok, ms: pmRes.ms, ...(pmRes.ok ? {} : { error: pmRes.error }) },
-      { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kaRes.ok ? {} : { error: kaRes.error }), ...(kalshiStale ? { stale: true } : {}) },
-      { name: mfRes.name, ok: mfRes.ok, ms: mfRes.ms, ...(mfRes.ok ? {} : { error: mfRes.error }) },
+      { name: pmRes.name, ok: pmRes.ok, ms: pmRes.ms, ...(polymarketCached ? { cached: true } : {}), ...(pmRes.ok ? {} : { error: pmRes.error }) },
+      { name: kaRes.name, ok: kaRes.ok, ms: kaRes.ms, ...(kalshiCached ? { cached: true } : {}), ...(kaRes.ok ? {} : { error: kaRes.error }), ...(kalshiStale ? { stale: true } : {}) },
+      ...(mfRes ? [{ name: mfRes.name, ok: mfRes.ok, ms: mfRes.ms, ...(mfRes.ok ? {} : { error: mfRes.error }) }] : []),
     ],
   })
 }

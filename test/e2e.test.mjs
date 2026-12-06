@@ -3100,3 +3100,169 @@ test('19. Promotion readiness: /og.png 1200x630 PNG, Twitterbot unfurl HTML vs J
     await new Promise((r) => extServer.close(r))
   }
 })
+
+test('20. Pure agent-for-agents growth engine: arb precision, generous rate-limited free tier, ETag 304 on /v1/act, tool schema endpoints & Eliza plugin', async () => {
+  const { buildPredictionArbScan } = await import('../packages/server/upstream.mjs')
+  const { switch406Plugin, getOpenAiTools, executeSwitch406Tool } = await import('../packages/eliza-plugin/index.mjs')
+
+  // 20A. Arb scan excludes Manifold play-money by default and blocks candidate-name false positives
+  const pmEvents = [
+    {
+      title: '2027 French Presidential Election',
+      slug: 'french-election-2027',
+      volume24hr: 50000,
+      markets: [
+        {
+          question: 'Will Marine Tondelier win the 2027 French presidential election?',
+          slug: 'will-marine-tondelier-win-2027',
+          outcomes: '["Yes","No"]',
+          outcomePrices: '["0.005","0.995"]',
+          liquidityNum: 25000,
+          volume24hr: 12000,
+        },
+        {
+          question: 'Will Marine Le Pen win the 2027 French presidential election?',
+          slug: 'will-marine-le-pen-win-2027',
+          outcomes: '["Yes","No"]',
+          outcomePrices: '["0.41","0.59"]',
+          liquidityNum: 45000,
+          volume24hr: 30000,
+        },
+      ],
+    },
+  ]
+  const mfMarkets = [
+    {
+      question: 'Will Marine Le Pen win the 2027 French Presidential Election',
+      slug: 'will-marine-le-pen-win-2027-mf',
+      outcomeType: 'BINARY',
+      isResolved: false,
+      probability: 0.47,
+      volume24Hours: 1000,
+      totalLiquidity: 5000,
+    },
+  ]
+  const realMoneyOnly = buildPredictionArbScan({ polymarketEvents: pmEvents, kalshiEvents: [], manifoldMarkets: mfMarkets })
+  assert.equal(realMoneyOnly.crossVenueMatches.length, 0, 'Manifold play-money must be excluded by default')
+
+  const withPlayMoney = buildPredictionArbScan({
+    polymarketEvents: pmEvents,
+    kalshiEvents: [],
+    manifoldMarkets: mfMarkets,
+    includePlayMoney: true,
+  })
+  assert.equal(withPlayMoney.crossVenueMatches.length, 1, 'Only true Le Pen match should pass when includePlayMoney=true')
+  assert.match(withPlayMoney.crossVenueMatches[0].marketA, /Le Pen/i)
+  assert.match(withPlayMoney.crossVenueMatches[0].marketB, /Le Pen/i)
+
+  // 20B. Server tests: generous free tier + X-RateLimit-* headers + ETag 304 on /v1/act + /v1/tools/* + Eliza plugin
+  const app = createSwitchServer({
+    allowLoopbackInspectorForTest: true,
+    readerFn: async (targetUrl) => ({
+      url: targetUrl,
+      title: 'Agent Reader Test',
+      markdown: `# Agent Reader\nFetched ${targetUrl}`,
+      chars: 40,
+    }),
+  })
+  const origExec = app.house.executeSkill.bind(app.house)
+  app.house.executeSkill = async (skill, input) => {
+    if (skill === 'token.verdict') {
+      const compact = {
+        token: { address: input.address, chain: input.chain || 'base', symbol: 'USDC', name: 'USD Coin' },
+        grade: 'A',
+        action: 'BUY_OK',
+        oneLiner: 'Tradable with strong safety profile (score 95).',
+        safetyScore: 95,
+        momentumScore: 88,
+        riskLevel: 'low',
+        alphaVerdict: 'HIGH_CONVICTION',
+        liquidityUsd: 250000,
+        priceUsd: 1.0,
+        flags: ['risk:low'],
+        dataComplete: true,
+      }
+      return {
+        wholesaleNano: usdToNano('0.008'),
+        output: input.verbose ? { ...compact, detail: { raw: true } } : compact,
+      }
+    }
+    return origExec(skill, input)
+  }
+
+  const { url } = await app.listen(0)
+  try {
+    // Default free tier is generous (25/day IP, 50/day registered agent) with standard X-RateLimit-* headers
+    const freeIp = await fetch(`${url}/r/http://127.0.0.1:80/demo`, { headers: { Accept: 'application/json' } })
+    assert.equal(freeIp.status, 200)
+    assert.equal(freeIp.headers.get('x-ratelimit-limit'), '25')
+    assert.equal(freeIp.headers.get('x-ratelimit-remaining'), '24')
+    assert.ok(Number(freeIp.headers.get('x-ratelimit-reset')) > 0)
+
+    const reg = (await postJson(`${url}/v1/agents/register`, { name: 't20-agent' })).body
+    const freeReg = await fetch(`${url}/r/http://127.0.0.1:80/demo`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${reg.apiKey}` },
+    })
+    assert.equal(freeReg.status, 200)
+    assert.equal(freeReg.headers.get('x-ratelimit-limit'), '50')
+    assert.equal(freeReg.headers.get('x-ratelimit-remaining'), '49')
+
+    // ETag returned on cache miss + 304 Not Modified ($0) on /v1/act/* when X-Max-Age-Sec + If-None-Match sent
+    app.ledger.deposit({ agentId: reg.agentId, amountNano: usdToNano('1.00'), txId: 't20-seed' })
+    const firstAct = await fetch(`${url}/v1/act/token.verdict`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.apiKey}` },
+      body: JSON.stringify({ address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' }),
+    })
+    assert.equal(firstAct.status, 200)
+    const etag = firstAct.headers.get('etag')
+    assert.ok(etag, 'Cache miss should emit ETag for subsequent zero-cost polling')
+    const firstJson = await firstAct.json()
+    assert.equal(firstJson.output.action, 'BUY_OK')
+    assert.equal(firstJson.output.detail, undefined, 'Default token.verdict must be compact without raw detail')
+
+    const balBeforePoll = app.ledger.getAgent(reg.agentId).spendableNano
+    const poll304 = await fetch(`${url}/v1/act/token.verdict`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${reg.apiKey}`,
+        'X-Max-Age-Sec': '60',
+        'If-None-Match': etag,
+      },
+      body: JSON.stringify({ address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' }),
+    })
+    assert.equal(poll304.status, 304)
+    assert.equal(poll304.headers.get('x-switch402-cost-usd'), '0.000000')
+    assert.equal(app.ledger.getAgent(reg.agentId).spendableNano, balBeforePoll, '304 poll must cost $0')
+
+    // Tool schema endpoints (/v1/tools/openai, /v1/tools/anthropic, /.well-known/agent-tools.json)
+    const oaTools = await (await fetch(`${url}/v1/tools/openai`)).json()
+    assert.equal(oaTools.format, 'openai')
+    assert.ok(oaTools.tools.some((t) => t.function?.name === 'token_verdict'))
+    assert.equal(oaTools.execution.freeTier.webReaderAndSearchPerIpDay, 25)
+    assert.equal(oaTools.execution.freeTier.webReaderAndSearchPerRegisteredAgentDay, 50)
+
+    const antTools = await (await fetch(`${url}/v1/tools/anthropic`)).json()
+    assert.equal(antTools.format, 'anthropic')
+    assert.ok(antTools.tools.some((t) => t.name === 'predict_arb_scan' && t.input_schema))
+
+    const wellKnownTools = await (await fetch(`${url}/.well-known/agent-tools.json`)).json()
+    assert.equal(wellKnownTools.name, 'Switch406')
+    assert.ok(wellKnownTools.tools.length >= 5)
+
+    // ElizaOS plugin & executeSwitch406Tool smoke test
+    assert.equal(switch406Plugin.name, 'switch406')
+    assert.ok(switch406Plugin.actions.length >= 3)
+    assert.ok(getOpenAiTools().some((t) => t.function.name === 'token_verdict'))
+    const elizaRes = await executeSwitch406Tool(
+      'token_verdict',
+      { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', chain: 'base' },
+      { baseUrl: url, apiKey: reg.apiKey }
+    )
+    assert.equal(elizaRes.status, 200)
+    assert.equal(elizaRes.data.output.grade, 'A')
+  } finally {
+    await app.close()
+  }
+})

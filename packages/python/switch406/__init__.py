@@ -12,8 +12,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-__version__ = "0.3.2"
-__all__ = ["Switch406", "Switch406Error", "fastapi_paywall"]
+__version__ = "0.3.3"
+__all__ = ["Switch406", "Switch406Error", "Switch406Toolkit", "fastapi_paywall"]
 
 _BOT_UA_RE = re.compile(
     r"GPTBot|OAI-SearchBot|ClaudeBot|Claude-Web|PerplexityBot|Google-Extended|CCBot|Bytespider|Amazonbot|Diffbot|meta-externalagent|curl/|python-requests|Go-http-client",
@@ -120,9 +120,31 @@ class Switch406:
         fn = self.fast if fast else self.act
         return fn("predict.arb_scan", {"q": query, "limit": limit})
 
-    def token_verdict(self, address: str, chain: str = "base", fast: bool = False) -> Dict[str, Any]:
+    def token_verdict(
+        self,
+        address: str,
+        chain: str = "base",
+        fast: bool = False,
+        verbose: bool = False,
+    ) -> Dict[str, Any]:
         fn = self.fast if fast else self.act
-        return fn("token.verdict", {"address": address, "chain": chain})
+        payload: Dict[str, Any] = {"address": address, "chain": chain}
+        if verbose:
+            payload["verbose"] = True
+        return fn("token.verdict", payload)
+
+    def deep_extract(
+        self,
+        query: str,
+        max_pages: int = 3,
+        max_chars_per_page: int = 4000,
+        fast: bool = False,
+    ) -> Dict[str, Any]:
+        fn = self.fast if fast else self.act
+        return fn(
+            "web.deep_extract",
+            {"q": query, "maxPages": int(max_pages), "maxCharsPerPage": int(max_chars_per_page)},
+        )
 
     def token_route(
         self,
@@ -283,3 +305,6 @@ def fastapi_paywall(
         return sync_wrapper
 
     return decorator
+
+
+from .tools import Switch406Toolkit  # noqa: E402,F401
