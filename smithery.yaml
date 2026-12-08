@@ -4,7 +4,7 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: 'npx',
-      args: ['-y', 'switch402-mcp', '--server', config.serverUrl || 'https://switch402.fly.dev'],
+      args: ['-y', 'switch402-mcp', '--server', config.serverUrl || 'https://switch406.com'],
       env: {}
     })
   configSchema:
@@ -14,5 +14,5 @@ startCommand:
         type: string
         title: Switch402 Server URL
         description: Base URL of the Switch402 grid server
-        default: https://switch402.fly.dev
+        default: https://switch406.com
     required: []

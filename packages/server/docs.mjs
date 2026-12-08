@@ -916,6 +916,7 @@ export function buildOpenApiSpec(origin, marketSnapshot) {
       contact: {
         name: 'Switch406',
         url: 'https://github.com/AlbertPa00/switch402',
+        email: 'alberto1999s@gmail.com',
       },
       'x-guidance':
         'Read /llms.txt for autonomous onboarding. Pay via Authorization: Bearer <ag_live_key>, balance top-up at /topup, or keyless x402 PAYMENT-SIGNATURE.',
