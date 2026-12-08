@@ -2704,6 +2704,12 @@ export function switch406BotPaywall() {
         let composedInput = input
         const dependencyResults = []
         if (depPlans.length > 0) {
+          // Preflight: the parent creator call must be routable BEFORE any dependency hop settles.
+          // Dependencies settle as independent ledger hops — if the parent fails afterwards, the
+          // buyer would have paid for dependency outputs they never receive.
+          if (!router.canFulfill(capability)) {
+            throw new Error(`Pipeline aborted before settlement: no online seller or House fallback for ${capability}`)
+          }
           const subKeyId = req._authSubKey?.id || null
           ledger.releaseReservation(authResult.reservationId)
           parentReservationId = ledger.reserve(authResult.buyerId, parentReserveNano, 'call', subKeyId)
