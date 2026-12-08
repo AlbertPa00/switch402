@@ -184,6 +184,10 @@ export function createSwitchServer(opts = {}) {
   const maxFreeTrialCallsPerIpPerDay = Number(
     opts.maxFreeTrialCallsPerIpPerDay ?? process.env.MAX_FREE_TRIAL_PER_IP_DAY ?? 10
   )
+  /** Share of upstream dependency platform fees rebated to the composing creator (25%) */
+  const compositionRebateBps = Number(
+    opts.compositionRebateBps ?? process.env.COMPOSITION_REBATE_BPS ?? 2500
+  )
   /** @type {Map<string, { expiresAt: number, data: object }>} cached free preview responses */
   const previewCache = new Map()
 
@@ -2723,6 +2727,7 @@ export function switch406BotPaywall() {
                 capability: dep.capability,
                 receiptId: depOut.settlement.receiptId,
                 costUsd: nanoToUsd(depOut.settlement.grossNano, 6),
+                platformNano: depOut.settlement.platformNano ? BigInt(depOut.settlement.platformNano) : 0n,
                 latencyMs: depOut.latencyMs,
                 output: depOut.output,
               })
@@ -2758,6 +2763,26 @@ export function switch406BotPaywall() {
           settledGrossNano: out.settlement.grossNano,
           isKeylessOmnibus: authResult.isKeylessOmnibus,
         })
+        // Composition rebate: creators whose pipelines consume upstream Switch406 dependencies
+        // earn a share of the platform fees those dependency hops generated. This turns every
+        // creator storefront into an incentivized distribution node for first-party skills.
+        // Funded exclusively from already-collected treasury fees; farming is loss-making since
+        // the rebate is only a fraction of fees the buyer actually paid.
+        let compositionRebate = null
+        const depPlatformFeesNano = dependencyResults.reduce((sum, d) => sum + (d.platformNano || 0n), 0n)
+        if (depPlatformFeesNano > 0n && out.provider && !out.provider.startsWith('ag_house')) {
+          const rebateNano = (depPlatformFeesNano * BigInt(compositionRebateBps)) / 10_000n
+          if (rebateNano > 0n) {
+            const paid = ledger.reinvestTreasuryToBuyer(out.provider, rebateNano)
+            if (paid > 0n) {
+              compositionRebate = {
+                rebateUsd: nanoToUsd(paid, 6),
+                shareBps: compositionRebateBps,
+                note: 'Composition rebate: share of platform fees from upstream dependency hops, credited to the creator',
+              }
+            }
+          }
+        }
         const receiptUrl = `${origin}/v1/receipts/${out.settlement.receiptId}`
         sendJson(
           res,
@@ -2775,12 +2800,13 @@ export function switch406BotPaywall() {
             ...(dependencyResults.length
               ? {
                   dependencies: dependencyResults.map((d) => {
-                    const { output: _depOutput, ...depMeta } = d
+                    const { output: _depOutput, platformNano: _depFee, ...depMeta } = d
                     return depMeta
                   }),
                 }
               : {}),
             ...(rebate ? { rebate } : {}),
+            ...(compositionRebate ? { compositionRebate } : {}),
             latencyMs: out.latencyMs + dependencyResults.reduce((sum, d) => sum + (d.latencyMs || 0), 0),
             output: out.output,
           },
