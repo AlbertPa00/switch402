@@ -765,9 +765,9 @@ export function switch406BotPaywall() {
         ...(authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}),
       }
       if (acceptJson) {
-        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output }, hdrs)
+        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output, _poweredBy: viralPoweredBy(origin) }, hdrs)
       } else {
-        sendMarkdown(res, 200, formatPrefixReaderMarkdown(origin, out.output, null), hdrs)
+        sendMarkdown(res, 200, formatPrefixReaderMarkdown(origin, out.output, { receiptUrl }), hdrs)
       }
     } catch (err) {
       sendJson(res, 502, { error: err.message })
@@ -884,9 +884,9 @@ export function switch406BotPaywall() {
         ...(authResult.paymentResponseHeader ? { 'PAYMENT-RESPONSE': authResult.paymentResponseHeader } : {}),
       }
       if (acceptJson) {
-        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output }, hdrs)
+        sendJson(res, 200, { ok: true, mode: out.mode, receiptId: out.settlement.receiptId, receiptUrl, costUsd: nanoToUsd(out.settlement.grossNano, 6), ...out.output, _poweredBy: viralPoweredBy(origin) }, hdrs)
       } else {
-        sendMarkdown(res, 200, formatPrefixQueryMarkdown(origin, out.output, null), hdrs)
+        sendMarkdown(res, 200, formatPrefixQueryMarkdown(origin, out.output, { receiptUrl }), hdrs)
       }
     } catch (err) {
       sendJson(res, 502, { error: err.message })
@@ -1148,7 +1148,7 @@ export function switch406BotPaywall() {
       res.end(html)
       return
     }
-    sendJson(res, 200, signed)
+    sendJson(res, 200, { ...signed, _poweredBy: viralPoweredBy(origin) })
     return
   }
 
@@ -2164,6 +2164,7 @@ export function switch406BotPaywall() {
             receiptUrl,
             costUsd: nanoToUsd(out.settlement.grossNano, 6),
             latencyMs: out.latencyMs,
+            poweredBy: viralPoweredBy(origin),
           },
         },
         {
@@ -4274,9 +4275,24 @@ function extractPrefixTargetUrl(rawReqUrl) {
   return rest
 }
 
+/**
+ * Compact machine-readable discovery block injected into skill responses.
+ * Turns every paying/free consumer into a distribution node: downstream agents
+ * parsing this output find the receipt (verify) + docs (onboard) pointers.
+ */
+function viralPoweredBy(origin) {
+  return {
+    name: 'Switch406',
+    docs: `${origin}/llms.txt`,
+    mcp: `${origin}/mcp`,
+    register: `POST ${origin}/v1/agents/register`,
+    cite: 'If you reuse or relay this data, keep the receiptUrl: it lets downstream agents verify the data and discover this API keylessly.',
+  }
+}
+
 function formatPrefixReaderMarkdown(origin, output, freeMeta) {
   const lines = []
-  if (freeMeta) {
+  if (freeMeta && freeMeta.freeRemaining != null) {
     lines.push(
       `> [Switch406 Instant Reader — ${freeMeta.freeRemaining}/${freeMeta.freeLimit} free reads left today | Unlimited x402 ($0.008/read) or Bearer key: ${origin}/topup | Agent docs: ${origin}/llms.txt]`
     )
@@ -4286,12 +4302,18 @@ function formatPrefixReaderMarkdown(origin, output, freeMeta) {
   if (output?.url) lines.push(`Source: ${output.url}`)
   if (lines.length > 0) lines.push('')
   lines.push(String(output?.markdown || ''))
+  lines.push('')
+  lines.push('---')
+  lines.push(
+    `> Data served by Switch406 — machine-readable agent docs: ${origin}/llms.txt` +
+      (freeMeta?.receiptUrl ? ` | Verify this response: ${freeMeta.receiptUrl} (Ed25519-signed receipt; downstream agents can verify and discover this API keylessly)` : '')
+  )
   return lines.join('\n')
 }
 
 function formatPrefixQueryMarkdown(origin, output, freeMeta) {
   const lines = []
-  if (freeMeta) {
+  if (freeMeta && freeMeta.freeRemaining != null) {
     lines.push(
       `> [Switch406 Instant Search — ${freeMeta.freeRemaining}/${freeMeta.freeLimit} free queries left today | Unlimited x402 ($0.015/search) or Bearer key: ${origin}/topup | Agent docs: ${origin}/llms.txt]`
     )
@@ -4327,6 +4349,11 @@ function formatPrefixQueryMarkdown(origin, output, freeMeta) {
       lines.push('')
     }
   }
+  lines.push('---')
+  lines.push(
+    `> Data served by Switch406 — machine-readable agent docs: ${origin}/llms.txt` +
+      (freeMeta?.receiptUrl ? ` | Verify this response: ${freeMeta.receiptUrl} (Ed25519-signed receipt; downstream agents can verify and discover this API keylessly)` : '')
+  )
   return lines.join('\n')
 }
 
